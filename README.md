@@ -1,134 +1,195 @@
-<p align="center"><img src="assets/branding/wsm-icon.png" width="128" alt="WSM icon"></p>
-<h1 align="center">WSM</h1>
-<p align="center"><strong>Windows Subsystem for macOS</strong><br>Like WSL — but for macOS apps.</p>
-<p align="center"><img src="assets/branding/release-badge.svg" alt="Release 0.2.1"> <img src="assets/branding/platform-badge.svg" alt="Windows x64"> <img src="assets/branding/runtime-badge.svg" alt="macOS Tahoe"></p>
+<p align="center"><img src="assets/branding/wsm-icon.png" width="128" alt="LSM icon"></p>
+<h1 align="center">LSM</h1>
+<p align="center"><strong>Linux Subsystem for macOS</strong><br>Like WSL — but for macOS apps, on Linux.</p>
+<p align="center"><img src="assets/branding/lsm-status-badge.svg" alt="Status: preview"> <img src="assets/branding/lsm-platform-badge.svg" alt="Platform: Linux x86-64"> <img src="assets/branding/lsm-runtime-badge.svg" alt="Runtime: macOS Tahoe"></p>
 
-WSM brings macOS applications to your Windows desktop. Inspired by the convenience of WSL, it manages a virtualized macOS runtime in the background and presents supported apps in their own windows alongside your Windows applications.
+LSM runs macOS apps on the Linux desktop. A macOS runtime runs in the background under KVM, and every app window it
+opens shows up as a window of its own on your Linux desktop, next to your Linux apps. There is no macOS desktop to
+switch to.
 
-After setup, add an app through the WSM library or open a supported Mac installer from File Explorer. WSM integrates app windows with the Windows taskbar, offers Start menu and desktop shortcuts, and provides shared clipboard and Windows drive access. The runtime can pause when idle and resume when needed.
+LSM is a fork of [WSM, the Windows Subsystem for macOS](https://github.com/mxhm11cr/WSM). It keeps WSM's idea and
+its macOS-side tooling, and replaces the Windows host (WHPX, DirectComposition, WebView2) with a Linux one: KVM,
+Wayland windows through SDL3, and one `lsm` command.
 
-> **Compatibility:** Application support and functionality vary; some integrations are still being improved.
+[Getting started](#getting-started) · [Using it](#using-it) · [How it works](#how-it-works) · [Limits](#limits) · [FAQ](#faq)
 
-[Download](https://github.com/mxhm11cr/WSM/releases/download/v0.2.1/WSM-Setup-0.2.1.exe) · [Getting started](#getting-started) · [Features](#features) · [Screenshots](#screenshots) · [Performance](#performance) · [How it works](#how-it-works) · [FAQ](#faq)
+## Screenshots
 
-## See it running
+macOS apps as Linux windows on Omarchy (Hyprland), captured from the Linux side:
 
-![Safari on the Windows desktop](assets/screenshots/s1.png)
+| Safari | TextEdit | Calculator |
+| --- | --- | --- |
+| ![Safari as a Linux window](assets/screenshots/linux/safari.png) | ![TextEdit as a Linux window](assets/screenshots/linux/textedit.png) | ![Calculator as a Linux window](assets/screenshots/linux/calculator.png) |
 
-### Safari on Windows
-
-https://github.com/user-attachments/assets/e5e10dcc-f928-4ec8-910c-68377bc18349
-
-[Watch the full Safari video](assets/videos/safari.mp4)
-
-### WSM App Library
-
-https://github.com/user-attachments/assets/dc418428-faef-4d71-acfd-998a7267f0c0
-
-[Watch the full library video](assets/videos/library.mp4)
+Each window has macOS's own rounded corners and is a normal, separately movable window on the Linux side.
 
 ## Features
 
-- **Individual app windows** — macOS applications appear alongside Windows applications, with their own taskbar icons.
-- **App library and installation** — manage apps from WSM or open supported `.dmg`, `.pkg`, and `.app` files.
-- **GPU acceleration** — a virtual GPU exposes Metal support to the macOS runtime.
-- **Desktop integration** — shortcuts, keyboard mapping, clipboard sharing, and access to Windows drives.
-- **Background runtime** — WSM manages the runtime and can pause it when inactive.
+- **One Linux window per macOS window.** Menus, popovers and sheets open as popups attached to their app's window.
+- **GPU acceleration.** macOS gets a Metal 3 GPU through [reims-vgpu](https://github.com/steelbrain/reims-vgpu),
+  which runs it on the host's Vulkan driver (tested on an NVIDIA RTX 2070).
+- **Unattended setup.** `lsm setup` downloads macOS from Apple and installs it without any clicks.
+- **Fits your monitor.** macOS runs at your largest monitor's usable size, and windows open where macOS places them.
+- **Desktop integration.** Shared clipboard in both directions, your keyboard layout applied inside macOS, and
+  launcher entries for Mac apps.
+- **Install Mac software** from `.dmg`, `.pkg`, `.zip` or `.app` files with `lsm install`.
 
 ## Getting started
 
 ### Requirements
 
-- Windows 10 (21H2 or newer) or Windows 11 on x64.
-- Hardware virtualization enabled and Windows Hypervisor Platform available.
-- 6 GB RAM minimum; more memory is recommended for multitasking.
-- A Vulkan-capable GPU; an SSD and sufficient free disk space for macOS are recommended.
-- An internet connection for initial setup.
+- x86-64 Linux with **kernel 7.2 or newer** (older kernels can corrupt guest memory with reims-vgpu).
+- KVM: `/dev/kvm` and `/dev/udmabuf` usable by your user (join the `kvm` group).
+- A Vulkan driver.
+- About 70 GB of free disk during setup (the installer is ~20 GB and is deleted afterwards; macOS takes ~45 GB).
+- 16 GB of RAM or more (macOS gets 6 GB).
+- SDL3, CMake, Ninja, a C++20 compiler and the OpenSSH client.
 
-### Installation
+LSM runs on any Wayland desktop and falls back to X11. Window placement and sizing use Hyprland's IPC when Hyprland
+is running; elsewhere, the compositor places windows itself.
 
-1. Download [WSM-Setup-0.2.1.exe](https://github.com/mxhm11cr/WSM/releases/download/v0.2.1/WSM-Setup-0.2.1.exe).
-2. Run the installer and choose where to install WSM.
-3. Open WSM and follow the setup wizard to prepare the macOS runtime.
-4. Add a supported app or choose a built-in app from the library, then launch it from WSM or its shortcut.
+### Install
 
-The WSM package does not include a macOS disk image; setup downloads macOS from Apple. The first launch after a full shutdown takes longer than launching an app when the runtime is already running.
+```sh
+# 1. reims-ctl, its QEMU and reims-util (builds QEMU; about 20 minutes the first time)
+git clone https://github.com/steelbrain/reims-vgpu
+reims-vgpu/scripts/install-ctl.sh
 
-## Screenshots
+# 2. LSM
+git clone https://github.com/janoschbl/WSM lsm && cd lsm
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
+ninja -C build
+build/bin/lsm doctor
+```
 
-**Mac App Store on the Windows desktop**
+### Set up macOS
 
-![Mac App Store on the full Windows desktop](assets/screenshots/s2.png)
+Read Apple's [macOS Software License Agreement](https://www.apple.com/legal/sla/), then:
 
-**Safari on the Windows desktop**
+```sh
+build/bin/lsm setup --accept-license
+```
 
-![Safari on the full Windows desktop](assets/screenshots/s1.png)
+Setup downloads macOS Tahoe from Apple (about 20 GB) and installs it. It then creates the runtime's account, SSH
+key and automatic login. It needs no clicks and takes about 40 minutes on a fast connection. If it's interrupted,
+run it again and it resumes.
 
-## Performance
+### Hyprland (Omarchy)
 
-Example measurements from a Windows 11 system with the WSM runtime on an SSD:
+LSM's windows have the app id `lsm-mac`. macOS draws its own window frame, so float the windows and drop the
+compositor's border:
 
-| Measurement | Result |
+```lua
+-- ~/.config/hypr/hyprland.lua (Hyprland 0.56, Lua config)
+o.window("^lsm-mac$", { tag = "-default-opacity", float = true, border_size = 0, rounding = 0, opacity = "1 1" })
+-- macOS's whole screen during setup (its resolution follows this window's size)
+o.window("^reims-vgpu$", { float = true, size = { 1440, 900 }, center = true })
+```
+
+```ini
+# hyprland.conf (older Hyprland)
+windowrule = float, class:^(lsm-mac)$
+windowrule = noborder, class:^(lsm-mac)$
+```
+
+## Using it
+
+```sh
+lsm run                        # start macOS in the background and show its app windows
+lsm open com.apple.Safari      # bundle id, app name ("TextEdit") or a path inside macOS
+lsm install ~/Downloads/App.dmg
+lsm desktop com.apple.Safari Safari   # launcher entry
+lsm shell                      # a shell inside macOS
+lsm stop                       # shut macOS down
+```
+
+- **Ctrl acts as Command**, so Ctrl+C, Ctrl+V, Ctrl+S and so on work as on Linux.
+- Drag a window by its empty title bar. macOS's yellow button minimizes the Linux window.
+- Closing an app's last window quits the app.
+- `lsm open` hands the app to the running session, or starts one.
+
+| Setting | Effect |
 | --- | --- |
-| Cold boot to ready | 47–49 seconds |
-| Resume from idle and open an app | Around 2.5 seconds |
-| Warm app launch to first paint | Around 1.4–2.4 seconds |
-| Compacted runtime disk | 18.7 GB |
+| `LSM_MONITOR=HDMI-A-1` | Fit macOS to this monitor instead of the largest one |
+| `LSM_RESOLUTION=1920x1080` | Use this resolution for macOS |
+| `LSM_KEEP_RESOLUTION=1` | Never restart a running macOS to change its resolution |
+| `LSM_KEYBOARD=de` | Keyboard layout for macOS (default: `XKBLAYOUT` from `/etc/vconsole.conf`) |
+| `LSM_ROOT=/path` | Where LSM keeps its files (default `~/.local/share/lsm`) |
 
-Results depend on hardware, storage, app, and configuration. See [performance notes](docs/PERFORMANCE.md) for more context.
+### Xcode
+
+Xcode runs as a normal app. It needs an Apple Account to download, which [xcodes](https://github.com/XcodesOrg/xcodes)
+handles inside macOS:
+
+```sh
+lsm shell 'mkdir -p ~/bin && curl -fsSL -o /tmp/x.zip https://github.com/XcodesOrg/xcodes/releases/latest/download/xcodes.zip && unzip -o /tmp/x.zip -d ~/bin'
+lsm shell '~/bin/xcodes install --latest --experimental-unxip'   # asks for your Apple Account and a 2FA code
+lsm open com.apple.dt.Xcode
+```
+
+Download to a folder outside `~/Downloads`, `~/Documents` and `~/Desktop`. macOS doesn't let processes started over
+SSH read those folders.
 
 ## How it works
 
-WSM uses a virtualized macOS environment with hardware acceleration. Its host service manages the runtime, tracks macOS windows and forwards their contents and input to individual Windows windows. The manager provides setup and the app library; guest-side services handle application integration and shared resources.
-
 ```text
-Windows desktop & WSM Manager
-        ↓
-Host service & window compositor
-        ↓
-Virtualized macOS runtime & guest services
-        ↓
-macOS applications
+Linux desktop (Wayland): one SDL3 window per macOS window
+        ↑ frames                  ↓ keyboard, mouse, clipboard
+lsm: window streamer + setup + CLI
+        ↑ VNC frames, QMP          ↓ QMP input, SSH commands
+QEMU + KVM + reims-vgpu (Metal → Vulkan on the host GPU)
+        ↑
+macOS Tahoe runtime and its apps
 ```
+
+- **Window list:** one long-lived SSH session runs a small JXA script in macOS. It reports app windows with
+  their position, size and stacking order, plus clipboard changes.
+- **Pixels:** QEMU's VNC server pushes the areas of macOS's screen that changed; right after input, LSM reads QMP
+  screendumps instead (fresher). Each window's rectangle is cropped out, its rounded corners are cut (radius
+  measured per window), and it is shown in its own Linux window.
+- **Input:** events on a Linux window are mapped to macOS screen coordinates and sent over QMP as USB HID input,
+  so apps get normal keyboard and mouse events.
+- **Setup:** `reims-ctl` makes the VM and downloads macOS from Apple. LSM drives macOS Recovery over QMP and reads
+  each command's result from the screen (Terminal turns green or red). It installs macOS, then prepares the account
+  from Recovery.
+
+## Limits
+
+- **Windows overlap inside macOS.** All apps share one macOS screen. Where another app's window covers part of a
+  window, LSM shows that window's last uncovered pixels. Focusing a Linux window brings its app to the front in
+  macOS too.
+- **Frame rate** follows QEMU's VNC updates. Typing and scrolling are fine; video is choppy.
+- **Placement** uses Hyprland's IPC. On other compositors, macOS windows open where the compositor puts them.
+- **No Linux folders inside macOS yet.** WSM's Windows-drive sharing isn't ported.
+- **One macOS user**, made by setup; LSM signs in with its own key.
+- Run macOS only on hardware its license allows.
 
 ## Project structure
 
-- `src/wsm-core` — host checks and runtime management.
-- `src/wsm-runtime` — background service, app management, setup and streaming.
-- `src/wsm-compositor` — Windows window composition.
-- `src/wsm-manager` — setup wizard and app library interface.
-- `src/wsm-guest` and `src/wsm-guest-agent` — guest-side scripts and integration.
-- `src/wsm-services` and `src/wsm-proto` — services and shared protocol definitions.
-- `tests` — core tests; `packaging` — release packaging.
+- `src/lsm` — the Linux host: CLI, setup, window streamer, SDL3 windows, QMP client.
+- `src/wsm-guest` — scripts that run inside macOS (setup from Recovery, runtime profile, app installer), shared
+  with WSM.
+- `docs/LINUX.md` — notes on the Linux host.
+- `src/wsm-*` — WSM's original Windows host, still building on Windows from the same tree.
 
 ## FAQ
 
-### Is WSM a virtual machine?
+### Is this a virtual machine?
 
-WSM uses a virtualized macOS runtime behind the scenes. Its goal is to integrate individual applications into your Windows workflow, rather than require you to work inside a separate desktop.
+Yes, under the hood: macOS runs in QEMU with KVM. LSM's job is to make its apps behave like Linux apps, so you never
+work inside a separate macOS desktop.
+
+### Why does macOS restart when I change monitors?
+
+macOS runs at the size of the monitor it's fitted to. If that size changes, LSM restarts macOS once at the new size.
+Set `LSM_KEEP_RESOLUTION=1` to prevent that, or `LSM_MONITOR` to pin a monitor.
 
 ### Will every Mac app work?
 
-Compatibility varies with the app, its architecture, and its requirements. Some applications or integrations may not work yet.
-
-### Can I access Windows files?
-
-WSM exposes Windows drives inside macOS through `~/Windows`. An application may ask for permission to access a shared volume.
-
-### Why is the first launch slower?
-
-The macOS runtime needs to start after a full shutdown. Opening an app while it is already running or resuming from idle is generally faster. An SSD is recommended.
-
-## Roadmap
-
-- Mirror the macOS menu bar into app windows.
-- Improve application compatibility and desktop integration.
-- Explore a lighter runtime mode.
-
-## Building from source
-
-The native components use C++20, CMake, MSVC and WebView2. The current build configuration also references development-machine paths and separately acquired dependencies; it needs adjustment before it is portable. The release packaging script expects a prepared runtime and build outputs.
+Most x86-64 and Universal apps should. Apps that need Apple Silicon only, or hardware a VM doesn't have, won't.
 
 ## Acknowledgments
 
-WSM builds on work from QEMU, reims-vgpu, OpenCore, EDK2 and other upstream projects. macOS and related marks belong to Apple Inc.; Windows belongs to Microsoft Corporation. WSM is an independent project and is not affiliated with either company.
+LSM is a fork of [WSM](https://github.com/mxhm11cr/WSM) by mxhm11cr, and builds on
+[reims-vgpu](https://github.com/steelbrain/reims-vgpu) (its QEMU, GPU and `reims-ctl`), QEMU, OpenCore, EDK2 and
+SDL. macOS and related marks belong to Apple Inc. LSM is an independent project and is not affiliated with Apple.
