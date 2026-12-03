@@ -2,12 +2,12 @@
 
 **Linux Subsystem for macOS.** LSM boots macOS Tahoe in a VM and shows each Mac app as its own window on your Linux desktop.
 
-```{image} ../assets/screenshots/linux/safari-system-settings.png
-:alt: Safari and System Settings in separate windows next to a Linux terminal on Omarchy
+```{image} ../assets/screenshots/linux/lsm-apps.png
+:alt: Safari, Xcode, Calculator and System Settings as separate windows on an Omarchy desktop
 :width: 100%
 ```
 
-It is a Linux port of [WSM](https://github.com/mxhm11cr/WSM), built on [reims-vgpu](https://github.com/steelbrain/reims-vgpu) for GPU acceleration. It is an early preview. I test it on Omarchy 4 with Hyprland, and that is the only setup that works so far. Ubuntu, Debian and Fedora are next.
+It is a Linux port of [WSM](https://github.com/mxhm11cr/WSM), built on [reims-vgpu](https://github.com/steelbrain/reims-vgpu) for GPU acceleration. It is an early preview. I test it on Omarchy 4 with Hyprland, and that is the only setup that works so far. Ubuntu, Debian and Fedora are next. The universal Xcode 26.6 runs too, see [Status](status.md).
 
 ::::{grid} 1 1 2 2
 :gutter: 3
@@ -30,10 +30,10 @@ Download macOS Tahoe from Apple and install it. Takes one to two hours.
 Open apps, install `.dmg` files, add launcher entries.
 :::
 
-:::{grid-item-card} Status
+:::{grid-item-card} Status and roadmap
 :link: status
 :link-type: doc
-What works, what is coming, and the known limits.
+What works today, and what I want to build next.
 :::
 ::::
 
@@ -60,4 +60,5 @@ configuration
 
 how-it-works
 status
+roadmap
 ```

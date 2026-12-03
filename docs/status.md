@@ -1,6 +1,6 @@
 # Status
 
-LSM is a preview. It works on one distro today and I'm adding the rest in the open.
+LSM is a preview. It works on one distro today, and I'm adding the rest in the open. See the [roadmap](roadmap.md) for what comes next.
 
 ## Supported hosts
 
@@ -11,19 +11,23 @@ LSM is a preview. It works on one distro today and I'm adding the rest in the op
 | Fedora | Planned, next. |
 | Other distros | Planned after the ones above. |
 
-## Coming
+## Apps I have run
 
-- **Window titling.** Every window is named after its app right now. Real per-window titles are coming.
-- **Smoother animation and video.**
-- **Cleaner rendering** when Mac windows overlap.
-- **Shared folders** between Linux and macOS.
-- More improvements as I find them.
+| App | Result |
+| --- | --- |
+| Xcode 26.6 (universal, build 17F113) | Opens a Swift package and indexes it. `xcodebuild` builds an x86_64 executable that runs. Swift 6.3.3. |
+| Safari | Works. |
+| System Settings | Works. |
+| Calculator | Works. |
+| TextEdit | Works. |
+
+Not tried yet: the iOS Simulator, code signing, and debugging on a real device.
 
 ## Known limits
 
-- Mac apps need an Intel (x86-64) build.
-- One to two hours for the first setup.
-- Floating windows need a Hyprland window rule. See [Hyprland setup](hyprland.md).
+- Mac apps need an Intel (x86-64) build. Universal apps work.
+- The first setup takes one to two hours.
+- Mac windows float. Hyprland needs a window rule for that, see [Hyprland setup](hyprland.md). Tiling by default is on the roadmap.
 
 ## Credits
 

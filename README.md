@@ -10,13 +10,13 @@ Run Safari, Xcode and the rest of your Mac apps as normal windows on your Linux 
 
 <img src="assets/branding/lsm-platform-badge.svg" alt="Platform: Linux x86-64"> <img src="assets/branding/lsm-runtime-badge.svg" alt="Runtime: macOS Tahoe"> <img src="assets/branding/lsm-status-badge.svg" alt="Status: preview">
 
-[**Documentation**](https://janoschbl.github.io/LSM/) · [**Install**](https://janoschbl.github.io/LSM/install.html) · [Status](https://janoschbl.github.io/LSM/status.html) · [Report a bug](https://github.com/janoschbl/LSM/issues)
+[**Documentation**](https://lsm.readthedocs.io/en/latest/) · [**Install**](https://lsm.readthedocs.io/en/latest/install.html) · [Roadmap](https://lsm.readthedocs.io/en/latest/roadmap.html) · [Status](https://lsm.readthedocs.io/en/latest/status.html) · [Report a bug](https://github.com/janoschbl/LSM/issues)
 
 <br>
 
-<img src="assets/screenshots/linux/safari-system-settings.png" width="880" alt="Safari and System Settings in separate windows next to a Linux terminal on Omarchy">
+<img src="assets/screenshots/linux/lsm-apps.png" width="880" alt="Safari, Xcode, Calculator and System Settings as separate windows on an Omarchy desktop">
 
-<sub>Safari and System Settings, running on Omarchy. Yes, that is a Mac next to my terminal.</sub>
+<sub>Safari, Xcode, Calculator and System Settings on one Omarchy desktop. Every window is a real Linux window.</sub>
 
 </div>
 
@@ -30,16 +30,32 @@ It is a Linux port of [WSM](https://github.com/mxhm11cr/WSM), the Windows Subsys
 
 This is an early preview and I'm building it in the open. Mac apps need an Intel build.
 
+## Xcode runs
+
+The universal Xcode 26.6 (the build that ships both x86_64 and arm64) runs inside LSM. I checked this before writing it down: Xcode opens a Swift package, indexes it, and `xcodebuild` builds an x86_64 executable that runs. The Swift toolchain is 6.3.3. That is the Xcode in the screenshot above.
+
+What I have not tried yet: the iOS Simulator, signing, and debugging on a real device.
+
 ## Works today
 
 | Distro | Status |
 | --- | --- |
 | **Omarchy 4** (Hyprland) | Works. This is what I test on. |
-| Ubuntu and Debian | Next. |
-| Fedora | Next. |
-| Other distros | Probably, once the ones above are done. |
+| Ubuntu and Debian | Planned, next. |
+| Fedora | Planned, next. |
+| Other distros | After the ones above. |
 
-Also coming: proper window titles (every window is currently named after its app), plus smoother animation and video. The full list is on the [status page](https://janoschbl.github.io/LSM/status.html).
+## Roadmap
+
+Nothing below is promised for a date. This is what I want to build, roughly in order.
+
+- **Tiling by default.** Mac windows currently need a float rule in Hyprland. I want them to behave like any other window in your tiling layout.
+- **Ubuntu, Debian and Fedora**, with packages so you don't have to build from source.
+- **A custom app launcher and installer**, so you can pick and install Mac apps without the terminal.
+- **Smoother animation and lower input latency.**
+- **Cleaner rendering** when Mac windows overlap, and shared folders between Linux and macOS.
+
+The long version, including ideas I haven't committed to, is on the [roadmap page](https://lsm.readthedocs.io/en/latest/roadmap.html).
 
 ## Install
 
@@ -78,15 +94,7 @@ lsm desktop com.apple.Safari Safari   # add Safari to your app launcher
 lsm stop                              # shut the VM down
 ```
 
-Floating windows on Hyprland, monitor and keyboard settings, and troubleshooting are in the [documentation](https://janoschbl.github.io/LSM/).
-
-<div align="center">
-
-<img src="assets/screenshots/linux/xcode.png" width="880" alt="Xcode on Omarchy with a Swift source file open">
-
-<sub>Xcode with a Swift project open.</sub>
-
-</div>
+Floating windows on Hyprland, monitor and keyboard settings, and troubleshooting are in the [documentation](https://lsm.readthedocs.io/en/latest/).
 
 ## Thanks
 
