@@ -25,3 +25,4 @@ __pycache__/
 *.img
 *.rom
 *.fd
+/docs/_build/

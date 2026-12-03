@@ -1,0 +1,5 @@
+sphinx>=8
+furo
+myst-parser
+sphinx-copybutton
+sphinx-design
