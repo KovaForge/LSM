@@ -311,6 +311,17 @@ bool Provisioner::step_wait_first_boot(bool resumed) {
         // done needs a restart seen, Recovery's Terminal gone, and a lit, quiet screen.
         double lit = lit_fraction();
         if (lit >= 0 && lit < 0.01 && !restarted) { restarted = true; say("the installer restarted the runtime"); }
+        // Setup Assistant turns the display off after a few minutes: a black screen then
+        // hides the finished install. A pointer nudge wakes it (and does nothing otherwise).
+        if (restarted && lit >= 0 && lit < 0.01) {
+            QmpClient q(vm_dir_ + "/qmp.sock");
+            std::string r;
+            for (int x : {16000, 16400, 16000})
+                q.execute("{\"execute\":\"input-send-event\",\"arguments\":{\"events\":[{\"type\":\"abs\",\"data\":{\"axis\":\"x\",\"value\":" +
+                          std::to_string(x) + "}},{\"type\":\"abs\",\"data\":{\"axis\":\"y\",\"value\":16000}}]}}", r, 1000);
+            sleep_ms(1500);
+            lit = lit_fraction();
+        }
         // A real screen (many colours: Setup Assistant, a login window), not the installer's flat
         // grey or black phases, and not Recovery's Terminal.
         uint64_t sig = 0;
