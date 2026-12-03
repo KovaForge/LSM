@@ -67,3 +67,4 @@ runtime/config/share-token
 runtime/config/share-off
 runtime/config/hidden-apps.txt
 runtime/config/setup-running
+build/
