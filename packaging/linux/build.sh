@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Run in the disposable x86-64 Debian 12 builder.
+set -euo pipefail
+
+out=${1:?Usage: build.sh ABSOLUTE_OUTPUT_DIRECTORY}
+: "${GITHUB_SHA:?Set GITHUB_SHA to the LSM commit being built}"
+[[ $out == /* && $GITHUB_SHA =~ ^[0-9a-f]{40}$ && $(uname -m) == x86_64 ]] || {
+    echo 'Expected an absolute output directory, a full commit SHA, and x86-64.' >&2
+    exit 2
+}
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+export DEBIAN_FRONTEND=noninteractive
+
+apt-get update
+apt-get install -y --no-install-recommends ca-certificates curl g++ cmake ninja-build pkg-config \
+    libwayland-dev libwayland-bin libxkbcommon-dev libdecor-0-dev \
+    libx11-dev libxcursor-dev libxext-dev libxi-dev libxfixes-dev libxrandr-dev libxss-dev libxtst-dev \
+    libegl-dev libgl-dev
+
+sdl_version=3.4.20
+sdl_hash=f3bb06f55bed9557227a700af2ea62e49497ebdf58037732a731a5fb3ef8581f
+sdl_archive="$work/SDL3-$sdl_version.tar.gz"
+curl --fail --location --retry 3 --silent --show-error \
+    "https://github.com/libsdl-org/SDL/releases/download/release-$sdl_version/SDL3-$sdl_version.tar.gz" \
+    --output "$sdl_archive"
+printf '%s  %s\n' "$sdl_hash" "$sdl_archive" | sha256sum --strict -c -
+tar -xzf "$sdl_archive" -C "$work"
+sdl="$work/SDL3-$sdl_version"
+cmake -S "$sdl" -B "$work/sdl-build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    -DSDL_SHARED=OFF -DSDL_STATIC=ON -DSDL_TEST_LIBRARY=OFF \
+    -DSDL_WAYLAND=ON -DSDL_X11=ON
+# SDL can leave a requested driver off when a build dependency is missing.
+grep -Fx '#define SDL_VIDEO_DRIVER_WAYLAND 1' "$work/sdl-build/include-config-release/build_config/SDL_build_config.h"
+grep -Fx '#define SDL_VIDEO_DRIVER_X11 1' "$work/sdl-build/include-config-release/build_config/SDL_build_config.h"
+cmake --build "$work/sdl-build"
+cmake --install "$work/sdl-build" --prefix "$work/sdl"
+
+archive=LSM-linux-x86_64
+stage="$work/$archive"
+cmake -S "$root" -B "$work/lsm-build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_PREFIX_PATH="$work/sdl"
+cmake --build "$work/lsm-build"
+cmake --install "$work/lsm-build" --prefix "$stage" --strip
+install -Dm644 "$sdl/LICENSE.txt" "$stage/share/licenses/lsm/SDL-LICENSE.txt"
+install -m 644 "$root/packaging/linux/INSTALL.md" "$stage/INSTALL.md"
+install -m 644 "$root/packaging/linux/runtime-deps.sh" "$stage/runtime-deps.sh"
+
+{
+    printf 'lsm_commit=%s\nsdl_version=%s\nsdl_sha256=%s\n' "$GITHUB_SHA" "$sdl_version" "$sdl_hash"
+    printf 'compiler=%s\nlibc=%s\n' "$(g++ -dumpfullversion)" "$(getconf GNU_LIBC_VERSION)"
+} > "$stage/BUILDINFO"
+mkdir -p "$out"
+tar -czf "$out/$archive.tar.gz" -C "$work" "$archive"
+(cd -- "$out" && sha256sum "$archive.tar.gz" > SHA256SUMS)
