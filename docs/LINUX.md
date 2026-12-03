@@ -61,6 +61,13 @@ compositor's border:
 o.window("^wsm-mac$", { tag = "-default-opacity", float = true, border_size = 0, rounding = 0, no_shadow = true, opacity = "1 1" })
 ```
 
+During setup, reims-ctl shows macOS's whole screen in a window of class `reims-vgpu`, and the guest's
+resolution follows that window's size. A fixed floating size keeps it usable:
+
+```lua
+o.window("^reims-vgpu$", { float = true, size = { 1440, 900 }, center = true })
+```
+
 ```ini
 # hyprland.conf (older Hyprland)
 windowrule = float, class:^(wsm-mac)$
@@ -68,9 +75,21 @@ windowrule = noborder, class:^(wsm-mac)$
 windowrule = noshadow, class:^(wsm-mac)$
 ```
 
+## Tested
+
+Ryzen 7 1700X, RTX 2070 (NVIDIA proprietary), Omarchy, Hyprland 0.56, kernel 7.2.8: macOS Tahoe 26.7.3 installed
+unattended (download ~10 min, install ~25 min), Metal 3 on the RTX 2070 through reims-vgpu; TextEdit, Calculator and
+context menus show as their own windows; German keyboard layout picked up from the host.
+
 ## Limits
 
+- On Tahoe 26.7, macOS still showed some per-user first-login screens once (Update Mac Automatically, Apple Account,
+  Age Range, Analytics, FileVault, Welcome) despite the skip keys the setup writes. Click through them once
+  (`reims-ctl start wsm-default` shows the screen, or drive it over QMP); they don't come back.
+- Free space: the install peaks at ~20 GB (installer) + ~45 GB (macOS disk). `wsm` deletes nothing on the host;
+  remove `~/.local/share/reims-ctl/installers/*.img` once setup is done.
 - Wayland doesn't let a client place its windows, so a macOS window opens where the compositor puts it, not
   where it is inside macOS. Menus and popovers are xdg-popups placed relative to their app's window.
 - Frames come from QEMU's VNC server (changed areas only) and, right after input, QMP screendumps.
-- Keys are sent as physical key positions; macOS's keyboard layout must match the host's.
+- Keys are sent as physical key positions; `wsm run` switches macOS to the host's layout (`/etc/vconsole.conf`'s
+  `XKBLAYOUT`, or `WSM_KEYBOARD=de`).
