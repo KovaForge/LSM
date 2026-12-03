@@ -25,14 +25,14 @@
 #include <thread>
 
 namespace fs = std::filesystem;
-using namespace wsm::lnx;
+using namespace lsm::lnx;
 
 namespace {
 
-const std::string kVm = "wsm-default";
+const std::string kVm = default_vm();
 constexpr int kSshPort = 2222;
 
-std::string sock_path() { return wsm_root() + "/lsm.sock"; }
+std::string sock_path() { return lsm_root() + "/lsm.sock"; }
 
 int reims(const std::string& a1, const std::vector<std::string>& rest = {}, std::string* out = nullptr) {
     std::vector<std::string> argv{reims_ctl_bin(), a1};
@@ -48,11 +48,11 @@ bool ssh_ready(int timeout_ms = 15000) {
     return run(a, nullptr, timeout_ms) == 0;
 }
 
-// WSM's QEMU options (port of RuntimeHost::apply_profile): frames pushed by QEMU's VNC server,
-// zero writes stored as nothing, two QMP sockets of WSM's own (input, frame capture), and no
+// LSM's QEMU options: frames pushed by QEMU's VNC server,
+// zero writes stored as nothing, two QMP sockets of LSM's own (input, frame capture), and no
 // window for macOS's own screen once it is set up.
 // The runtime's screen in points, so macOS sizes and places windows for the host's monitor:
-// $WSM_RESOLUTION (WxH), else the monitor's usable area plus macOS's (hidden) menu bar.
+// $LSM_RESOLUTION (WxH), else the monitor's usable area plus macOS's (hidden) menu bar.
 std::string wanted_resolution(const HostArea& a) {
     if (!env("RESOLUTION").empty()) return env("RESOLUTION");
     if (!a.ok) return {};
@@ -74,11 +74,12 @@ void apply_profile() {
         reims("set", {kVm, "--resolution", want});
     }
     std::string toml = read_file(d + "/vm.toml");
-    if (fs::exists(wsm_root() + "/runtime-ready") && toml.find("REIMS_VGPU_WINDOW = \"0\"") == std::string::npos)
+    if (fs::exists(lsm_root() + "/runtime-ready") && toml.find("REIMS_VGPU_WINDOW = \"0\"") == std::string::npos)
         reims("set", {kVm, "--env", "REIMS_VGPU_WINDOW=0"});
-    if (toml.find("wsm-cap.sock") == std::string::npos)
-        reims("set", {kVm, "--extra-args", "-vnc 127.0.0.1:15,display=gfx -set drive.disk.detect-zeroes=on -qmp unix:" + d +
-                                               "/wsm-in.sock,server=on,wait=off -qmp unix:" + d + "/wsm-cap.sock,server=on,wait=off"});
+    const std::string cap = qmp_socket(kVm, "cap");
+    if (toml.find(cap) == std::string::npos)
+        reims("set", {kVm, "--extra-args", "-vnc 127.0.0.1:15,display=gfx -set drive.disk.detect-zeroes=on -qmp unix:" +
+                    qmp_socket(kVm, "in") + ",server=on,wait=off -qmp unix:" + cap + ",server=on,wait=off"});
 }
 
 bool ensure_running() {
@@ -142,7 +143,7 @@ void serve(Streamer& st, int lsock) {
 
 int listen_control() {
     const std::string p = sock_path();
-    fs::create_directories(wsm_root());
+    fs::create_directories(lsm_root());
     unlink(p.c_str());
     int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     sockaddr_un a{};
@@ -227,10 +228,10 @@ int cmd_doctor() {
     std::string out;
     bool rc = run({reims_ctl_bin(), "--version"}, &out, 10000) == 0;
     all &= line(rc, "reims-ctl (" + reims_ctl_bin() + ")", "install reims-vgpu: scripts/install-ctl.sh");
-    all &= line(fs::exists(guest_scripts_dir() + "/provision/wsm-offline-setup.sh"), "guest scripts (" + guest_scripts_dir() + ")");
+    all &= line(fs::exists(guest_scripts_dir() + "/provision/lsm-offline-setup.sh"), "guest scripts (" + guest_scripts_dir() + ")");
     bool made = fs::exists(vm_dir(kVm) + "/vm.toml");
     line(made, "runtime created (" + vm_dir(kVm) + ")", "lsm setup --accept-license");
-    line(fs::exists(wsm_root() + "/runtime-ready"), "macOS installed and set up for WSM", "lsm setup --accept-license");
+    line(fs::exists(lsm_root() + "/runtime-ready"), "macOS installed and set up for LSM", "lsm setup --accept-license");
     bool up = vm_running();
     line(up, "runtime running", "lsm run");
     if (up) line(ssh_ready(), "macOS reachable over SSH", "wait for it to boot, or: lsm setup --repair");
@@ -249,7 +250,7 @@ int cmd_install(const std::string& file) {
         a.push_back(c);
         return run(a, out, to, [](const std::string& l) { std::cerr << l << "\n"; });
     };
-    ex("mkdir -p ~/Library/Caches/WSM/inbox ~/Library/Caches/WSM/icons");
+    ex("mkdir -p ~/Library/Caches/LSM/inbox ~/Library/Caches/LSM/icons");
     std::string name = fs::path(file).filename().string();
     auto cp = [](const std::string& from, const std::string& to) {
         auto a = scp_argv(kSshPort);
@@ -259,14 +260,14 @@ int cmd_install(const std::string& file) {
         return run(a, nullptr, 3600 * 1000) == 0;
     };
     log_line("install", "copying " + name + " into macOS");
-    if (!cp(guest_scripts_dir() + "/agent/wsm-install.sh", "Library/Caches/WSM/wsm-install.sh") ||
-        !cp(file, "Library/Caches/WSM/inbox/" + name)) {
+    if (!cp(guest_scripts_dir() + "/agent/lsm-install.sh", "Library/Caches/LSM/lsm-install.sh") ||
+        !cp(file, "Library/Caches/LSM/inbox/" + name)) {
         std::cerr << "copy failed\n";
         return 1;
     }
     std::string out;
-    int rc = ex("zsh ~/Library/Caches/WSM/wsm-install.sh ~/Library/Caches/WSM/inbox/" + sh_quote(name) +
-                "; rc=$?; rm -rf ~/Library/Caches/WSM/inbox/" + sh_quote(name) + "; exit $rc", &out, 3600 * 1000);
+    int rc = ex("zsh ~/Library/Caches/LSM/lsm-install.sh ~/Library/Caches/LSM/inbox/" + sh_quote(name) +
+                "; rc=$?; rm -rf ~/Library/Caches/LSM/inbox/" + sh_quote(name) + "; exit $rc", &out, 3600 * 1000);
     std::cout << out;
     return rc;
 }
@@ -279,10 +280,20 @@ int cmd_desktop(const std::string& bundle, std::string name) {
     ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
     if (n <= 0) return 1;
     exe[n] = 0;
-    std::string file = apps + "/wsm-" + bundle + ".desktop";
-    write_file(file,
+    // Update existing launchers in place so their pinned desktop IDs still work.
+    std::string legacy = apps + "/wsm-" + bundle + ".desktop";
+    std::string file = fs::exists(legacy) ? legacy : apps + "/lsm-" + bundle + ".desktop";
+    std::string icon = lsm_root() + "/icons/" + bundle + ".png";
+    if (!fs::exists(icon)) {
+        const std::string source_icon = LSM_SOURCE_DIR "/assets/branding/lsm-mac.svg";
+        icon = fs::exists(source_icon) ? source_icon : "lsm-mac";
+    }
+    if (!write_file(file,
                "[Desktop Entry]\nType=Application\nName=" + name + "\nComment=macOS app (LSM)\nExec=" + std::string(exe) +
-                   " open " + bundle + "\nIcon=" + wsm_root() + "/icons/" + bundle + ".png\nCategories=Utility;\nStartupWMClass=lsm-mac\n");
+                   " open " + bundle + "\nIcon=" + icon + "\nCategories=Utility;\nStartupWMClass=lsm-mac\n")) {
+        std::cerr << "Couldn't write " << file << "\n";
+        return 1;
+    }
     std::cout << "wrote " << file << "\n";
     return 0;
 }
@@ -319,7 +330,7 @@ int main(int argc, char** argv) {
                          "Agreement (https://www.apple.com/legal/sla/) and run: lsm setup --accept-license\n";
             return 2;
         }
-        write_file(wsm_root() + "/license-acceptance", "Apple macOS Software License Agreement accepted via `lsm setup --accept-license`\n");
+        write_file(lsm_root() + "/license-acceptance", "Apple macOS Software License Agreement accepted via `lsm setup --accept-license`\n");
         return p.run() ? 0 : 1;
     }
     if (cmd == "run") return cmd_run(rest);

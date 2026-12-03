@@ -3,15 +3,15 @@
 # boots straight to an auto-logged-in session with remote login on, without Setup Assistant.
 # Writes only to the Data volume; the sealed system volume is never touched.
 #
-#   sh wsm-offline-setup.sh <payload dir>
+#   sh lsm-offline-setup.sh <payload dir>
 set -eu
 P=${1:?payload dir}
-log() { echo "wsm-setup: $*"; }
+log() { echo "lsm-setup: $*"; }
 
 # The Data volume: the APFS volume with the Data role on the internal disk.
 D=
 for v in /Volumes/*; do
-    case "$v" in */Installer|*/RECOVERY|*/WSMPAYLOAD) continue ;; esac
+    case "$v" in */Installer|*/RECOVERY|*/LSMPAYLOAD) continue ;; esac
     if diskutil info "$v" 2>/dev/null | grep -q "APFS Volume Role: *Data"; then D=$v; fi
     if [ -z "$D" ] && [ -d "$v - Data/private/var" ]; then D="$v - Data"; fi
 done
@@ -33,7 +33,7 @@ PW=$(cat "$P/password")
 if ! dscl -f "$DS" localonly -read "/Local/Target/Users/$U" >/dev/null 2>&1; then
     dscl -f "$DS" localonly -create "/Local/Target/Users/$U"
     dscl -f "$DS" localonly -create "/Local/Target/Users/$U" UserShell /bin/zsh
-    dscl -f "$DS" localonly -create "/Local/Target/Users/$U" RealName "WSM"
+    dscl -f "$DS" localonly -create "/Local/Target/Users/$U" RealName "LSM"
     dscl -f "$DS" localonly -create "/Local/Target/Users/$U" UniqueID $UID_
     dscl -f "$DS" localonly -create "/Local/Target/Users/$U" PrimaryGroupID 20
     dscl -f "$DS" localonly -create "/Local/Target/Users/$U" NFSHomeDirectory "/Users/$U"
@@ -45,7 +45,7 @@ H="$D/Users/$U"
 mkdir -p "$H/.ssh" "$H/Library/Preferences" "$H/Library/LaunchAgents"
 cp "$P/authorized_keys" "$H/.ssh/authorized_keys"
 chmod 700 "$H/.ssh"; chmod 600 "$H/.ssh/authorized_keys"
-# WSM runs its maintenance (runtime profile, app installs) with sudo, without a prompt.
+# LSM runs its maintenance (runtime profile, app installs) with sudo, without a prompt.
 mkdir -p "$D/private/etc/sudoers.d"
 echo "$U ALL=(ALL) NOPASSWD: ALL" > "$D/private/etc/sudoers.d/$U"
 chown 0:0 "$D/private/etc/sudoers.d/$U"; chmod 440 "$D/private/etc/sudoers.d/$U"
@@ -84,8 +84,8 @@ defaults write "$SA" MiniBuddyShouldLaunchToResumeSetup -bool false
 defaults write "$SA" SkipFirstLoginOptimization -bool true
 # Apple's license ("Terms and Conditions", then "welcome / Get Started"): Setup Assistant shows it
 # while the installer's cookie exists ("Showing terms because cookie exists"); Agree deletes the
-# cookie and records the first-run tasks as done. The user accepted the license with WSM's
-# Install button, so do the same here.
+# cookie and records the first-run tasks as done. The user accepted the license with
+# lsm setup --accept-license, so do the same here.
 rm -f "$D/private/var/db/.AppleSetupTermsOfService" "$D/private/var/db/.AppleSetupResume"
 GSA="$D/Library/Preferences/com.apple.SetupAssistant"
 defaults write "$GSA" DidRunFLO -bool true
@@ -109,7 +109,7 @@ log "auto login on"
 # 4. Remote login (sshd) for the host's runtime service; reached only through 127.0.0.1 forwarding.
 OVR="$D/private/var/db/com.apple.xpc.launchd/disabled.plist"
 mkdir -p "$(dirname "$OVR")"
-[ -f "$OVR" ] || defaults write "$OVR" _wsm -bool true
+[ -f "$OVR" ] || defaults write "$OVR" _lsm -bool true
 defaults write "$OVR" com.openssh.sshd -bool false
 log "ssh enabled"
 
@@ -153,8 +153,8 @@ defaults write "$D/Library/Preferences/com.apple.keyboardtype" keyboardtype -dic
 #    Settings plug-in (IndexSettings) can block for good on the trimmed runtime profile; the
 #    desktop (Finder/Dock) never starts. The watchdog ends a stuck IndexSettings so login
 #    continues, then removes itself once the runtime user's Finder is running.
-mkdir -p "$D/Library/WSM" "$D/Library/LaunchDaemons"
-cat > "$D/Library/WSM/first-login-watchdog.sh" <<'EOF'
+mkdir -p "$D/Library/LSM" "$D/Library/LaunchDaemons"
+cat > "$D/Library/LSM/first-login-watchdog.sh" <<'EOF'
 #!/bin/sh
 i=0
 while [ $i -lt 240 ]; do
@@ -165,28 +165,28 @@ while [ $i -lt 240 ]; do
     done
     i=$((i + 1)); sleep 5
 done
-launchctl bootout system/com.wsm.firstlogin 2>/dev/null
-rm -f /Library/LaunchDaemons/com.wsm.firstlogin.plist
+launchctl bootout system/com.lsm.firstlogin 2>/dev/null
+rm -f /Library/LaunchDaemons/com.lsm.firstlogin.plist
 EOF
-chmod 755 "$D/Library/WSM/first-login-watchdog.sh"
-cat > "$D/Library/LaunchDaemons/com.wsm.firstlogin.plist" <<'EOF'
+chmod 755 "$D/Library/LSM/first-login-watchdog.sh"
+cat > "$D/Library/LaunchDaemons/com.lsm.firstlogin.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-  <key>Label</key><string>com.wsm.firstlogin</string>
-  <key>ProgramArguments</key><array><string>/Library/WSM/first-login-watchdog.sh</string></array>
+  <key>Label</key><string>com.lsm.firstlogin</string>
+  <key>ProgramArguments</key><array><string>/Library/LSM/first-login-watchdog.sh</string></array>
   <key>RunAtLoad</key><true/>
 </dict></plist>
 EOF
-chown 0:0 "$D/Library/LaunchDaemons/com.wsm.firstlogin.plist"
-chmod 644 "$D/Library/LaunchDaemons/com.wsm.firstlogin.plist"
+chown 0:0 "$D/Library/LaunchDaemons/com.lsm.firstlogin.plist"
+chmod 644 "$D/Library/LaunchDaemons/com.lsm.firstlogin.plist"
 log "first-login fixes installed"
 
 chown -R $UID_:20 "$H"
 # `defaults write` from Recovery creates these root-only (0600). macOS ships them 0644, and
 # loginwindow's auto-login doesn't happen when it can't read com.apple.loginwindow.plist.
 chmod 644 "$D/Library/Preferences/"*.plist 2>/dev/null || true
-echo WSM-SETUP-OK > "$D/private/var/db/.wsm-setup-done"
+echo LSM-SETUP-OK > "$D/private/var/db/.lsm-setup-done"
 # The host shuts Recovery down next: everything above must be on the disk first.
 sync; sync
 log "done"

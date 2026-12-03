@@ -7,7 +7,7 @@
 #include <cstdlib>
 #include <thread>
 
-namespace wsm::lnx {
+namespace lsm::lnx {
 
 namespace {
 volatile std::sig_atomic_t g_stop = 0;
@@ -425,4 +425,4 @@ void SdlPresenter::loop() {
     }
 }
 
-} // namespace wsm::lnx
+} // namespace lsm::lnx

@@ -11,7 +11,7 @@
 
 namespace fs = std::filesystem;
 
-namespace wsm::lnx {
+namespace lsm::lnx {
 
 namespace {
 
@@ -54,20 +54,20 @@ std::vector<std::string> split_args(const std::string& s) {
 
 std::string guest_scripts_dir() {
     if (std::string e = env("GUEST_DIR"); !e.empty()) return e;
-    // Next to the binary (installed: <prefix>/share/wsm/wsm-guest), else the source tree.
+    // Next to the binary (installed: <prefix>/share/lsm/lsm-guest), else the source tree.
     char exe[4096];
     ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
     if (n > 0) {
         exe[n] = 0;
         fs::path p = fs::path(exe).parent_path();
-        for (auto c : {p / "../share/lsm/wsm-guest", p / "wsm-guest"})
+        for (auto c : {p / "../share/lsm/lsm-guest", p / "lsm-guest"})
             if (fs::exists(c / "provision")) return fs::weakly_canonical(c).string();
     }
-    return WSM_SOURCE_DIR "/src/wsm-guest";
+    return LSM_SOURCE_DIR "/src/lsm-guest";
 }
 
 Provisioner::Provisioner(std::string vm, int ssh_port)
-    : vm_(std::move(vm)), vm_dir_(vm_dir(vm_)), root_(wsm_root()), ssh_port_(ssh_port) {}
+    : vm_(std::move(vm)), vm_dir_(vm_dir(vm_)), root_(lsm_root()), ssh_port_(ssh_port) {}
 
 void Provisioner::say(const std::string& s) const { log_line("setup", s); }
 bool Provisioner::fail(const std::string& s) const { log_line("setup", "FAILED: " + s); return false; }
@@ -248,7 +248,7 @@ bool Provisioner::step_boot_recovery() {
         still = sig == prev ? still + 1 : 0;
         prev = sig;
     }
-    if (!open_recovery_terminal()) return fail("WSM couldn't take control of the macOS installer.");
+    if (!open_recovery_terminal()) return fail("LSM couldn't take control of the macOS installer.");
     return true;
 }
 
@@ -338,7 +338,7 @@ bool Provisioner::make_payload(std::string& dir, std::string& err) {
     fs::create_directories(gdir, ec);
     fs::permissions(gdir, fs::perms::owner_all, ec);
     if (!fs::exists(key)) {
-        if (lnx::run({"ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "wsm-runtime", "-f", key}, nullptr, 60000) != 0 ||
+        if (lnx::run({"ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "lsm-runtime", "-f", key}, nullptr, 60000) != 0 ||
             !fs::exists(key + ".pub")) {
             err = "ssh-keygen isn't available (install openssh).";
             return false;
@@ -352,15 +352,15 @@ bool Provisioner::make_payload(std::string& dir, std::string& err) {
         for (int i = 0; i < 20; ++i) pw.push_back(cs[rd() % (sizeof(cs) - 1)]);
         write_file(pwfile, pw, 0600);
     }
-    dir = root_ + "/tmp/wsm-payload";
+    dir = root_ + "/tmp/lsm-payload";
     fs::remove_all(dir, ec);
     fs::create_directories(dir, ec);
     write_file(dir + "/authorized_keys", read_file(key + ".pub"));
     write_file(dir + "/password", pw, 0600);
     write_file(dir + "/kcpassword", kcpassword(pw), 0600);
-    fs::copy_file(guest_scripts_dir() + "/provision/wsm-offline-setup.sh", dir + "/wsm-offline-setup.sh",
+    fs::copy_file(guest_scripts_dir() + "/provision/lsm-offline-setup.sh", dir + "/lsm-offline-setup.sh",
                   fs::copy_options::overwrite_existing, ec);
-    if (ec) { err = "WSM's guest scripts weren't found (" + guest_scripts_dir() + ")."; return false; }
+    if (ec) { err = "LSM's guest scripts weren't found (" + guest_scripts_dir() + ")."; return false; }
     return true;
 }
 
@@ -417,7 +417,7 @@ bool Provisioner::boot_into_recovery() {
         }
         if (opened) {
             sleep_ms(3000);
-            guest_shell("ls /Volumes/*/wsm-offline-setup.sh >/dev/null");
+            guest_shell("ls /Volumes/*/lsm-offline-setup.sh >/dev/null");
             if (wait_verdict(60) == Verdict::Green) return true;
         }
         say("Recovery Terminal not confirmed (attempt " + std::to_string(attempt + 1) + ")");
@@ -427,7 +427,7 @@ bool Provisioner::boot_into_recovery() {
 
 bool Provisioner::ssh_ok(int timeout_ms) const {
     auto a = ssh_argv(ssh_port_);
-    // Ready means WSM's account owns the desktop (auto-login is past any first-run screen)
+    // Ready means LSM's account owns the desktop (auto-login is past any first-run screen)
     // and sudo needs no password.
     a.push_back("sudo -n true && [ \"$(stat -f %Su /dev/console)\" = wsm ]");
     return lnx::run(a, nullptr, timeout_ms) == 0;
@@ -450,7 +450,7 @@ bool Provisioner::click_blue_button() {
 }
 
 bool Provisioner::step_first_boot_setup() {
-    say("Setting up macOS for WSM: account, sign-in and remote access");
+    say("Setting up macOS for LSM: account, sign-in and remote access");
     if (fs::exists(guest_key())) {
         // An earlier run may have set up the account already; then only the network was missing.
         if (read_file(vm_dir_ + "/vm.toml").find("enabled = false") != std::string::npos) {
@@ -464,15 +464,15 @@ bool Provisioner::step_first_boot_setup() {
     if (!make_payload(dir, err)) return fail(err);
     // The payload as a read-only FAT stick, only for this boot.
     reims("stop " + vm_);
-    reims("set " + vm_ + " --extra-args \"-drive if=none,id=wsmpayload,driver=vvfat,dir=" + dir +
-          ",fat-type=16,label=WSMPAYLOAD,read-only=on -device usb-storage,bus=xhci.0,drive=wsmpayload,removable=on\"");
+    reims("set " + vm_ + " --extra-args \"-drive if=none,id=lsmpayload,driver=vvfat,dir=" + dir +
+          ",fat-type=16,label=LSMPAYLOAD,read-only=on -device usb-storage,bus=xhci.0,drive=lsmpayload,removable=on\"");
     bool ok = boot_into_recovery();
     if (ok) {
-        guest_shell("P=$(dirname \"$(ls /Volumes/*/wsm-offline-setup.sh | head -1)\") && sh \"$P/wsm-offline-setup.sh\" \"$P\"");
+        guest_shell("P=$(dirname \"$(ls /Volumes/*/lsm-offline-setup.sh | head -1)\") && sh \"$P/lsm-offline-setup.sh\" \"$P\"");
         ok = wait_verdict(300) == Verdict::Green;
-        if (!ok) err = "macOS couldn't be set up for WSM.";
+        if (!ok) err = "macOS couldn't be set up for LSM.";
     } else {
-        err = "WSM couldn't start macOS's recovery system to finish the setup.";
+        err = "LSM couldn't start macOS's recovery system to finish the setup.";
     }
     if (ok) {
         // Let the writes reach the disk, then let QEMU flush its image (stop) and quit cleanly;
@@ -500,14 +500,14 @@ bool Provisioner::step_first_boot_setup() {
         if (t >= 120) click_blue_button();
         sleep_ms(20000);
     }
-    return fail("macOS started, but WSM couldn't sign in to it.");
+    return fail("macOS started, but LSM couldn't sign in to it.");
 }
 
 bool Provisioner::step_finish() {
     say("Finishing up");
     reims("eject " + vm_);
     reims("set " + vm_ + " --network true");
-    // From now on macOS's own screen is never shown; WSM shows app windows instead.
+    // From now on macOS's own screen is never shown; LSM shows app windows instead.
     reims("set " + vm_ + " --env REIMS_VGPU_WINDOW=0");
     write_file(root_ + "/runtime-ready", vm_ + "\n");
     say("macOS is ready");
@@ -543,4 +543,4 @@ bool Provisioner::repair_first_boot() {
     return true;
 }
 
-} // namespace wsm::lnx
+} // namespace lsm::lnx

@@ -3,15 +3,15 @@
 # software is in <file>: .dmg (any layout, license prompts accepted), .pkg/.mpkg, .zip, .tar(.gz),
 # or an .app bundle. Installing inside macOS keeps code signatures, symlinks and xattrs intact.
 #
-#   wsm-install.sh <file> <icon-dir>
+#   lsm-install.sh <file> <icon-dir>
 #
 # Output (stdout), one line per installed app:
 #   APP <bundle id>\t<name>\t<version>\t<app path>\t<icon png>
 # Progress/errors go to stderr as "STAGE <text>" / "ERROR <text>".
 setopt NULL_GLOB
-f="$1"; icons="${2:-$HOME/Library/Caches/WSM/icons}"
+f="$1"; icons="${2:-$HOME/Library/Caches/LSM/icons}"
 mkdir -p "$icons"
-work=$(mktemp -d /tmp/wsm-install.XXXXXX)
+work=$(mktemp -d /tmp/lsm-install.XXXXXX)
 marker="$work/.marker"; touch "$marker"; sleep 1
 mounts=()
 cleanup() { for m in $mounts; do hdiutil detach "$m" -force -quiet 2>/dev/null; done; rm -rf "$work"; }
@@ -89,7 +89,7 @@ handle_file() {
 
 if [[ "$f" == --builtin ]]; then
     # An app that ships with macOS (Safari, TextEdit, …): nothing to copy, just report it.
-    a="$2"; icons="${3:-$HOME/Library/Caches/WSM/icons}"; mkdir -p "$icons"
+    a="$2"; icons="${3:-$HOME/Library/Caches/LSM/icons}"; mkdir -p "$icons"
     [[ "$a" == /Applications/*.app || "$a" == /System/Applications/*.app || "$a" == /System/Applications/Utilities/*.app ]] \
         || fail "that isn't a built-in Mac app"
     [[ -d "$a" ]] || fail "${a:t:r} isn't part of this macOS"

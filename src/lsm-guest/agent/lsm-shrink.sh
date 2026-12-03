@@ -38,7 +38,7 @@ say "freed $(( (before - after) / 1024 )) MB"
 [[ "$1" == --leftovers-only ]] && { say "done; data volume uses $(df -h /System/Volumes/Data | awk 'NR==2 {print $3}')"; exit 0; }
 
 say "zeroing free space"
-Z=/private/var/tmp/wsm-zero
+Z=/private/var/tmp/lsm-zero
 sudo dd if=/dev/zero of=$Z bs=16m 2>/dev/null   # stops when the disk is full
 sync
 sudo rm -f $Z

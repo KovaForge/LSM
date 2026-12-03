@@ -21,7 +21,7 @@
 
 extern char** environ;
 
-namespace wsm::lnx {
+namespace lsm::lnx {
 
 namespace fs = std::filesystem;
 
@@ -84,11 +84,13 @@ std::string env(const char* name) {
     return {};
 }
 
-std::string wsm_root() {
+std::string lsm_root() {
     if (std::string r = env("ROOT"); !r.empty()) return r;
     const std::string base = env_or("XDG_DATA_HOME", home() + "/.local/share");
     // Set up before the rename (~/.local/share/wsm): keep using it.
-    if (!fs::exists(base + "/lsm") && fs::exists(base + "/wsm/runtime-ready")) return base + "/wsm";
+    if (!fs::exists(base + "/lsm") &&
+        (fs::exists(base + "/wsm/runtime-ready") || fs::exists(base + "/wsm/install-started")))
+        return base + "/wsm";
     return base + "/lsm";
 }
 
@@ -103,7 +105,18 @@ std::string vm_dir(const std::string& vm) {
     return env_or("XDG_DATA_HOME", home() + "/.local/share") + "/reims-ctl/vms/" + vm;
 }
 
-std::string guest_key() { return wsm_root() + "/guest/id_ed25519"; }
+std::string default_vm() {
+    // The reims-ctl name is part of an existing VM's path. Leave its disk in place.
+    if (!fs::exists(vm_dir("lsm-default") + "/vm.toml") &&
+        fs::exists(vm_dir("wsm-default") + "/vm.toml")) return "wsm-default";
+    return "lsm-default";
+}
+
+std::string qmp_socket(const std::string& vm, const char* channel) {
+    return vm_dir(vm) + (vm == "wsm-default" ? "/wsm-" : "/lsm-") + channel + ".sock";
+}
+
+std::string guest_key() { return lsm_root() + "/guest/id_ed25519"; }
 
 bool spawn(const std::vector<std::string>& argv, Proc& p) {
     int in[2], out[2];
@@ -116,7 +129,7 @@ bool spawn(const std::vector<std::string>& argv, Proc& p) {
     posix_spawn_file_actions_adddup2(&fa, out[1], 2);
     posix_spawnattr_t at;
     posix_spawnattr_init(&at);
-    // Own process group, so a Ctrl+C in the terminal reaches WSM and not every ssh it runs.
+    // Own process group, so a Ctrl+C in the terminal reaches LSM and not every ssh it runs.
     posix_spawnattr_setflags(&at, POSIX_SPAWN_SETPGROUP);
     posix_spawnattr_setpgroup(&at, 0);
     std::vector<char*> args;
@@ -312,4 +325,4 @@ HostArea host_area() {
     return a;
 }
 
-} // namespace wsm::lnx
+} // namespace lsm::lnx

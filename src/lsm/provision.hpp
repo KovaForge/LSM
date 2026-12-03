@@ -1,17 +1,17 @@
 #pragma once
-// Unattended macOS setup on Linux (port of wsm-runtime's Provisioner): reims-ctl makes the VM
+// Unattended macOS setup on Linux: reims-ctl makes the VM
 // and downloads macOS from Apple, then setup drives the installer's Recovery over QMP, installs
-// macOS, and prepares the installed system for WSM (account, SSH key, auto-login).
+// macOS, and prepares the installed system for LSM (account, SSH key, auto-login).
 #include <cstdint>
 #include <string>
 #include <vector>
 
-namespace wsm::lnx {
+namespace lsm::lnx {
 
 class Provisioner {
 public:
-    explicit Provisioner(std::string vm = "wsm-default", int ssh_port = 2222);
-    // Runs every step that isn't done yet. Returns true once macOS is ready for WSM.
+    explicit Provisioner(std::string vm, int ssh_port);
+    // Runs every step that isn't done yet. Returns true once macOS is ready for LSM.
     bool run();
     // Only the account / key / auto-login step (on an installed macOS).
     bool repair_first_boot();
@@ -49,7 +49,7 @@ private:
     int ssh_port_;
 };
 
-// The folder holding wsm-guest/ (the scripts that run inside macOS).
+// The folder holding lsm-guest/ (the scripts that run inside macOS).
 std::string guest_scripts_dir();
 
-} // namespace wsm::lnx
+} // namespace lsm::lnx

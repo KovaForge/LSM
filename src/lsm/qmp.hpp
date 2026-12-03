@@ -1,11 +1,11 @@
 #pragma once
-// QMP over QEMU's unix sockets (POSIX port of wsm-core's QmpUnixClient / QmpSession).
+// QMP over QEMU's unix sockets.
 #include <cstdint>
 #include <mutex>
 #include <string>
 #include <vector>
 
-namespace wsm::lnx {
+namespace lsm::lnx {
 
 // One connection per call: connect, greeting, qmp_capabilities, command.
 class QmpClient {
@@ -50,4 +50,4 @@ private:
 std::string key_event_cmd(const std::vector<std::pair<std::string, bool>>& events);
 bool read_ppm(const std::string& path, std::vector<uint8_t>& rgb, int& w, int& h);
 
-} // namespace wsm::lnx
+} // namespace lsm::lnx

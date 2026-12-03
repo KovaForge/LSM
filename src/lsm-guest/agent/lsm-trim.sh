@@ -6,16 +6,17 @@
 #
 # Kept on purpose, because apps rely on them: accountsd, cloudd (CloudKit), contactsd, quicklook,
 # talagent (window restoration), usernoted, coreaudiod, networking, mobileassetd (fonts),
-# keychain/security, WindowServer/Dock/Finder (the session), wallpaper (WSM's flat backdrop).
+# keychain/security, WindowServer/Dock/Finder (the session), wallpaper (LSM's backdrop).
 VERSION=8
-STAMP=/Library/WSM/trim-version
+STAMP=/Library/LSM/trim-version
+OLD_STAMP=/Library/WSM/trim-version
 U=$(id -u)
 # The stamp alone isn't proof: launchd writes its override database lazily, so a runtime that
 # was powered off right after trimming kept the stamp but lost the disables (seen: 10 of ~140).
 # Re-apply whenever a sentinel job is no longer disabled.
 applied() { launchctl print-disabled gui/$U 2>/dev/null | grep -q '"com.apple.tipsd" => disabled' &&
             launchctl print-disabled gui/$U 2>/dev/null | grep -q '"com.apple.suggestd" => disabled'; }
-[[ "$1" != "--force" && -f $STAMP && "$(cat $STAMP)" == "$VERSION" ]] && applied && { echo "trim: up to date (v$VERSION)"; exit 0; }
+[[ "$1" != "--force" && "$(cat $STAMP 2>/dev/null || cat $OLD_STAMP 2>/dev/null)" == "$VERSION" ]] && applied && { echo "trim: up to date (v$VERSION)"; exit 0; }
 
 user_jobs=(
   # Siri, Apple Intelligence, suggestions, knowledge graph
@@ -65,7 +66,7 @@ system_jobs=(
   com.apple.wifip2pd com.apple.wifivelocityd com.apple.biometrickitd com.apple.inputanalyticsd com.apple.mediaanalysisd
 )
 
-# The App Store and Apple ID: kept on (WSM offers the App Store), and switched back on for
+# The App Store and Apple ID: kept on, and switched back on for
 # runtimes trimmed before v8, which had them off.
 store_user=(com.apple.appstoreagent com.apple.appstorecomponentsd com.apple.commerce com.apple.amsaccountsd
             com.apple.amsengagementd com.apple.identityservicesd com.apple.followupd com.apple.FollowUpUI)
@@ -113,7 +114,7 @@ sudo pmset -a displaysleep 0 sleep 0 disksleep 0 powernap 0 >/dev/null 2>&1
 # sound is unaffected.
 sudo nvram StartupMute=%01 2>/dev/null
 
-# Nothing of macOS's own desktop may show up inside an app's window on Windows (WSM crops each
+# Nothing of macOS's own desktop may show up inside an app's window on Linux (LSM crops each
 # window out of the runtime's screen): no desktop widgets, no "click wallpaper to reveal
 # desktop" (a click in a window's transparent corner would slide every window away), no Stage
 # Manager, no edge tiling, no hot corners (bottom-right opened Quick Note), no Tips banners.
@@ -128,7 +129,7 @@ for c in tl tr bl br; do defaults write com.apple.dock wvous-$c-corner -int 1; d
 defaults write com.apple.dock show-recents -bool false
 defaults write com.apple.finder CreateDesktop -bool false # no desktop icons
 defaults write NSGlobalDomain NSQuitAlwaysKeepsWindows -bool false
-# Don't reopen at login the apps that were open at shutdown: they'd pop up on the Windows
+# Don't reopen at login the apps that were open at shutdown: they'd pop up on the Linux
 # desktop by themselves. Apps open when the user opens them.
 defaults write com.apple.loginwindow TALLogoutSavesState -bool false
 defaults write com.apple.loginwindow LoginwindowLaunchesRelaunchApps -bool false
@@ -139,7 +140,7 @@ killall Dock Finder NotificationCenter WindowManager tipsd chronod 2>/dev/null
 # Make the override database reach the disk before anything can power the runtime off.
 sync; sleep 1; sync
 on=$(launchctl print-disabled gui/$U 2>/dev/null | grep -c '=> disabled')
-sudo mkdir -p /Library/WSM && echo $VERSION | sudo tee $STAMP >/dev/null && sync
+sudo mkdir -p /Library/LSM && echo $VERSION | sudo tee $STAMP >/dev/null && sync
 echo "trim: v$VERSION applied ($ok jobs off, $on disabled in the session)"
 (( ${#refused} )) && echo "trim: SIP kept: ${refused[*]}"
 exit 0

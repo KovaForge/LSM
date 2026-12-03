@@ -1,5 +1,5 @@
 #pragma once
-// Puts each macOS app window on the Linux desktop as its own window (port of wsm-runtime's
+// Puts each macOS app window on the Linux desktop as its own window (originally based on WSM's
 // WindowStreamer):
 //   - Window list: one long-lived SSH session runs a small JXA script in the runtime that
 //     reports on-screen app windows (CGWindowListCopyWindowInfo).
@@ -21,7 +21,7 @@
 
 #include "util.hpp"
 
-namespace wsm::lnx {
+namespace lsm::lnx {
 
 struct GuestWindow {
     uint32_t wid = 0;
@@ -45,7 +45,7 @@ public:
 
 class Streamer {
 public:
-    Streamer(Presenter& out, std::string vm = "wsm-default", int ssh_port = 2222);
+    Streamer(Presenter& out, std::string vm, int ssh_port);
     ~Streamer();
 
     void start();
@@ -139,4 +139,4 @@ private:
     std::thread watch_t_, capture_t_, vnc_t_, input_t_;
 };
 
-} // namespace wsm::lnx
+} // namespace lsm::lnx

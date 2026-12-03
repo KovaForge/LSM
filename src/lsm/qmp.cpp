@@ -9,7 +9,7 @@
 #include <cstring>
 #include <fstream>
 
-namespace wsm::lnx {
+namespace lsm::lnx {
 
 namespace {
 
@@ -262,4 +262,4 @@ bool QmpSession::execute(const std::string& json_cmd, std::string& response, uin
     return QmpClient(fallback_).execute(json_cmd, response, timeout_ms);
 }
 
-} // namespace wsm::lnx
+} // namespace lsm::lnx

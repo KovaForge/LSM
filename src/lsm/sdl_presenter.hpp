@@ -12,7 +12,7 @@
 #include <string>
 #include <vector>
 
-namespace wsm::lnx {
+namespace lsm::lnx {
 
 class SdlPresenter : public Presenter {
 public:
@@ -82,4 +82,4 @@ private:
 // SDL scancode -> QEMU qcode (physical key). Ctrl acts as Command, like on Windows.
 const char* scancode_to_qcode(SDL_Scancode sc);
 
-} // namespace wsm::lnx
+} // namespace lsm::lnx

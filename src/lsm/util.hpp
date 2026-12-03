@@ -5,7 +5,7 @@
 #include <string>
 #include <vector>
 
-namespace wsm::lnx {
+namespace lsm::lnx {
 
 int64_t now_ms();
 void sleep_ms(int64_t ms);
@@ -17,13 +17,15 @@ std::string b64_decode(const std::string& in);
 std::string sh_quote(const std::string& s);
 
 // LSM's own files: $LSM_ROOT, else $XDG_DATA_HOME/lsm (~/.local/share/lsm).
-std::string wsm_root();
+std::string lsm_root();
 // $LSM_<name>, else the older $WSM_<name>; empty when neither is set.
 std::string env(const char* name);
 // reims-ctl's binary: $REIMS_CTL, else ~/.cargo/bin/reims-ctl, else reims-ctl on PATH.
 std::string reims_ctl_bin();
 // The runtime's VM folder: ~/.local/share/reims-ctl/vms/<vm>.
-std::string vm_dir(const std::string& vm = "wsm-default");
+std::string vm_dir(const std::string& vm);
+std::string default_vm();
+std::string qmp_socket(const std::string& vm, const char* channel);
 std::string guest_key();      // the runtime's SSH key (made by setup)
 
 // A child process with its stdin/stdout (stderr merged into stdout) as pipes.
@@ -63,8 +65,8 @@ struct HostArea {
     int x = 0, y = 0, w = 0, h = 0;
 };
 HostArea host_area();
-// macOS's menu bar (points). WSM doesn't show it, so the runtime's screen is the host area plus
+// macOS's menu bar (points). LSM doesn't show it, so the runtime's screen is the host area plus
 // this much, and a window at the runtime's top edge lands at the host area's top edge.
 constexpr int kMenuBarPt = 30;
 
-} // namespace wsm::lnx
+} // namespace lsm::lnx

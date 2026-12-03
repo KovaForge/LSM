@@ -20,7 +20,7 @@
 
 namespace fs = std::filesystem;
 
-namespace wsm::lnx {
+namespace lsm::lnx {
 
 namespace {
 
@@ -40,7 +40,7 @@ if (!screenFrame()) { out("N"); ObjC.import('stdlib'); $.exit(0); }
 // The runtime's desktop is one flat dark navy, a colour no neutral (dark-mode) UI uses, so the host
 // can tell it from window pixels when it measures and cuts the rounded corners.
 try {
-  var dir = "/Users/wsm/Library/Application Support/WSM", png = dir + "/backdrop-navy.png";
+  var dir = "/Users/wsm/Library/Application Support/LSM", png = dir + "/backdrop-navy.png";
   var fm = $.NSFileManager.defaultManager;
   fm.createDirectoryAtPathWithIntermediateDirectoriesAttributesError(dir, true, $(), null);
   if (!fm.fileExistsAtPath(png)) {
@@ -183,7 +183,7 @@ std::string btn_ev(const char* b, bool down) {
 } // namespace
 
 Streamer::Streamer(Presenter& out, std::string vm, int ssh_port)
-    : out_(out), vm_(std::move(vm)), vm_dir_(vm_dir(vm_)), root_(wsm_root()), ssh_port_(ssh_port) {}
+    : out_(out), vm_(std::move(vm)), vm_dir_(vm_dir(vm_)), root_(lsm_root()), ssh_port_(ssh_port) {}
 
 Streamer::~Streamer() { stop(); }
 
@@ -225,7 +225,7 @@ int Streamer::quick(const std::string& command, std::string* out, int64_t timeou
             a.push_back("exec /bin/zsh -s");
             if (!spawn(a, sh_)) return -1;
         }
-        std::string line = command + " 2>&1; echo \"__WSM_RC__ $?\"\n";
+        std::string line = command + " 2>&1; echo \"__LSM_RC__ $?\"\n";
         if (::write(sh_.in_w, line.data(), line.size()) != static_cast<ssize_t>(line.size())) {
             kill_proc(sh_);
             continue;
@@ -233,7 +233,7 @@ int Streamer::quick(const std::string& command, std::string* out, int64_t timeou
         std::string buf;
         int64_t deadline = now_ms() + timeout_ms;
         for (;;) {
-            size_t m = buf.find("__WSM_RC__ ");
+            size_t m = buf.find("__LSM_RC__ ");
             if (m != std::string::npos && buf.find('\n', m) != std::string::npos) {
                 if (out) *out = buf.substr(0, m);
                 return std::atoi(buf.c_str() + m + 11);
@@ -317,7 +317,7 @@ static std::string mac_layout(const std::string& xkb) {
 void Streamer::after_connect() {
     // Runtime profile (idle services off, etc.); best effort, once per connection.
     std::thread([this] {
-        quick("mkdir -p ~/Library/Caches/WSM/icons ~/Library/Caches/WSM/inbox", nullptr, 15000);
+        quick("mkdir -p ~/Library/Caches/LSM/icons ~/Library/Caches/LSM/inbox", nullptr, 15000);
         // An account made offline has no SecureToken; Tahoe then starts its per-user Setup Assistant
         // (FileVault, Apple Account, ...) at every login until one is granted. The only user with
         // none yet may grant itself one.
@@ -340,9 +340,9 @@ void Streamer::after_connect() {
         int rc = quick("osascript -l JavaScript -e " + sh_quote(js), &out, 15000);
         log_line("stream", "macOS keyboard layout " + id + (rc == 0 ? "" : " not set: " + out));
         auto a = scp_argv(ssh_port_);
-        a.push_back(guest_scripts_dir() + "/agent/wsm-trim.sh");
-        a.push_back("wsm@127.0.0.1:Library/Caches/WSM/wsm-trim.sh");
-        if (run(a, nullptr, 60000) == 0) guest_exec("zsh ~/Library/Caches/WSM/wsm-trim.sh", nullptr, 120000);
+        a.push_back(guest_scripts_dir() + "/agent/lsm-trim.sh");
+        a.push_back("wsm@127.0.0.1:Library/Caches/LSM/lsm-trim.sh");
+        if (run(a, nullptr, 60000) == 0) guest_exec("zsh ~/Library/Caches/LSM/lsm-trim.sh", nullptr, 120000);
     }).detach();
 }
 
@@ -631,7 +631,7 @@ void Streamer::vnc_loop() {
 }
 
 void Streamer::capture_loop() {
-    QmpSession qmp(vm_dir_ + "/wsm-cap.sock", vm_dir_ + "/qmp.sock");
+    QmpSession qmp(qmp_socket(vm_, "cap"), vm_dir_ + "/qmp.sock");
     const std::string ppm = root_ + "/tmp/stream.ppm";
     std::vector<uint8_t> shot;
     std::map<uint32_t, std::vector<uint8_t>> prev, clean;
@@ -831,7 +831,7 @@ void Streamer::queue_abs(int gx, int gy) {
 }
 
 void Streamer::input_loop() {
-    QmpSession qmp(vm_dir_ + "/wsm-in.sock", vm_dir_ + "/qmp.sock");
+    QmpSession qmp(qmp_socket(vm_, "in"), vm_dir_ + "/qmp.sock");
     while (running_.load()) {
         std::deque<std::string> batch;
         {
@@ -961,4 +961,4 @@ int Streamer::hit_test(uint32_t wid, int x, int y) {
     return (total && plain * 2 >= total) ? 1 : 0;
 }
 
-} // namespace wsm::lnx
+} // namespace lsm::lnx
