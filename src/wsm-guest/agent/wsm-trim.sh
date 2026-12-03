@@ -85,9 +85,19 @@ done
 
 # Spotlight: stop indexing every volume (mds stays for apps that query metadata).
 sudo mdutil -a -i off >/dev/null 2>&1
-# No automatic update checks or downloads, no Time Machine prompts.
-sudo defaults write /Library/Preferences/com.apple.SoftwareUpdate AutomaticCheckEnabled -bool false
-sudo defaults write /Library/Preferences/com.apple.SoftwareUpdate AutomaticDownload -bool false
+# No automatic installs, no Time Machine prompts. Tahoe's per-user Setup Assistant asks "Update Mac
+# Automatically" at every login while downloads are off, so record the answer "Only Download
+# Automatically" (downloads on, installs off) and skip its screens through managed preferences.
+sudo defaults write /Library/Preferences/com.apple.SoftwareUpdate AutomaticCheckEnabled -bool true
+sudo defaults write /Library/Preferences/com.apple.SoftwareUpdate AutomaticDownload -bool true
+sudo defaults write /Library/Preferences/com.apple.SoftwareUpdate AutomaticallyInstallMacOSUpdates -bool false
+sudo defaults write /Library/Preferences/com.apple.SoftwareUpdate ConfigDataInstall -bool false
+sudo defaults write /Library/Preferences/com.apple.SoftwareUpdate CriticalUpdateInstall -bool false
+sudo mkdir -p "/Library/Managed Preferences"
+sudo defaults write "/Library/Managed Preferences/com.apple.SetupAssistant.managed" SkipSetupItems -array \
+  Accessibility Appearance AppleID AppStore Biometric Diagnostics FileVault iCloudDiagnostics iCloudStorage \
+  Intelligence Location Privacy ScreenTime Siri SoftwareUpdate TermsOfAddress TOS TrueTone UnlockWithWatch Wallpaper Welcome
+sudo chmod 644 "/Library/Managed Preferences/com.apple.SetupAssistant.managed.plist"
 sudo defaults write /Library/Preferences/com.apple.commerce AutoUpdate -bool false
 sudo defaults write /Library/Preferences/com.apple.TimeMachine DoNotOfferNewDisksForBackup -bool true 2>/dev/null
 # Interface work nobody sees: no animations, no transparency, no sleep of the display.

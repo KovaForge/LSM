@@ -53,14 +53,14 @@ std::vector<std::string> split_args(const std::string& s) {
 } // namespace
 
 std::string guest_scripts_dir() {
-    if (const char* e = std::getenv("WSM_GUEST_DIR"); e && *e) return e;
+    if (std::string e = env("GUEST_DIR"); !e.empty()) return e;
     // Next to the binary (installed: <prefix>/share/wsm/wsm-guest), else the source tree.
     char exe[4096];
     ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
     if (n > 0) {
         exe[n] = 0;
         fs::path p = fs::path(exe).parent_path();
-        for (auto c : {p / "../share/wsm/wsm-guest", p / "wsm-guest"})
+        for (auto c : {p / "../share/lsm/wsm-guest", p / "wsm-guest"})
             if (fs::exists(c / "provision")) return fs::weakly_canonical(c).string();
     }
     return WSM_SOURCE_DIR "/src/wsm-guest";
@@ -278,7 +278,7 @@ bool Provisioner::step_install() {
                 "chmod -R 755 \"$A\" && [ -x \"$A/Contents/Resources/startosinstall\" ]");
     if (wait_verdict(1800) != Verdict::Green) return fail("The macOS installer couldn't be copied to the disk.");
 
-    // Apple's license was accepted by the user when they ran `wsm setup --accept-license`.
+    // Apple's license was accepted by the user when they ran `lsm setup --accept-license`.
     say("Installing macOS (this takes a while; the PC stays usable)");
     guest_shell(pick_target + " && A=$(ls -d \"$V\"/Applications/Install\\ macOS*.app | head -1) && "
                 "\"$A/Contents/Resources/startosinstall\" --agreetolicense --volume \"$V\"");

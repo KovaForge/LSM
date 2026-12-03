@@ -16,6 +16,7 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <regex>
 #include <thread>
 
 extern char** environ;
@@ -77,9 +78,18 @@ static std::string env_or(const char* name, const std::string& fallback) {
 
 static std::string home() { return env_or("HOME", "/tmp"); }
 
+std::string env(const char* name) {
+    for (const char* pre : {"LSM_", "WSM_"})
+        if (const char* v = std::getenv((std::string(pre) + name).c_str()); v && *v) return v;
+    return {};
+}
+
 std::string wsm_root() {
-    if (const char* r = std::getenv("WSM_ROOT"); r && *r) return r;
-    return env_or("XDG_DATA_HOME", home() + "/.local/share") + "/wsm";
+    if (std::string r = env("ROOT"); !r.empty()) return r;
+    const std::string base = env_or("XDG_DATA_HOME", home() + "/.local/share");
+    // Set up before the rename (~/.local/share/wsm): keep using it.
+    if (!fs::exists(base + "/lsm") && fs::exists(base + "/wsm/runtime-ready")) return base + "/wsm";
+    return base + "/lsm";
 }
 
 std::string reims_ctl_bin() {
@@ -252,6 +262,54 @@ void log_line(const std::string& tag, const std::string& msg) {
     std::strftime(ts, sizeof(ts), "%H:%M:%S", std::localtime(&t));
     std::fprintf(stderr, "%s [%s] %s\n", ts, tag.c_str(), msg.c_str());
     std::fflush(stderr);
+}
+
+HostArea host_area() {
+    HostArea a;
+    if (!std::getenv("HYPRLAND_INSTANCE_SIGNATURE")) return a;
+    std::string out;
+    if (run({"hyprctl", "monitors", "-j"}, &out, 5000) != 0) return a;
+    // One top-level object per monitor (nested ones, like activeWorkspace, end in "},\n").
+    std::vector<std::string> mons;
+    for (size_t pos = 0;;) {
+        size_t next = out.find("\n},{", pos);
+        mons.push_back(out.substr(pos, next == std::string::npos ? std::string::npos : next - pos));
+        if (next == std::string::npos) break;
+        pos = next + 4;
+    }
+    auto num = [](const std::string& m, const char* key, double& v) {
+        std::smatch r;
+        if (!std::regex_search(m, r, std::regex(std::string("\"") + key + "\": (-?[0-9.]+)"))) return false;
+        v = std::stod(r[1]);
+        return true;
+    };
+    // $LSM_MONITOR by name, else the largest monitor (not the focused one: macOS restarts
+    // when its screen size changes, so the choice must not follow the focus around).
+    const std::string want = env("MONITOR");
+    double best = -1;
+    for (const std::string& m : mons) {
+        std::smatch nm;
+        std::string name = std::regex_search(m, nm, std::regex("\"name\": \"([^\"]+)\"")) ? std::string(nm[1]) : "";
+        double mw = 0, mh = 0;
+        num(m, "width", mw); num(m, "height", mh);
+        if (!want.empty() ? name != want : mw * mh <= best) continue;
+        best = mw * mh;
+        double x, y, w, h, sc = 1;
+        if (!num(m, "x", x) || !num(m, "y", y) || !num(m, "width", w) || !num(m, "height", h)) continue;
+        num(m, "scale", sc);
+        int rl = 0, rt = 0, rr = 0, rb = 0;
+        std::smatch r;
+        if (std::regex_search(m, r, std::regex("\"reserved\": \\[(\\d+), (\\d+), (\\d+), (\\d+)\\]"))) {
+            rl = std::stoi(r[1]); rt = std::stoi(r[2]); rr = std::stoi(r[3]); rb = std::stoi(r[4]);
+        }
+        a.name = name;
+        a.x = static_cast<int>(x) + rl;
+        a.y = static_cast<int>(y) + rt;
+        a.w = static_cast<int>(w / sc) - rl - rr;
+        a.h = static_cast<int>(h / sc) - rt - rb;
+        a.ok = a.w > 0 && a.h > 0;
+    }
+    return a;
 }
 
 } // namespace wsm::lnx

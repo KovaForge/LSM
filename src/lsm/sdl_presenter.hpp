@@ -20,6 +20,8 @@ public:
     ~SdlPresenter() override;
     bool init(std::string& err);
     void attach(Streamer* s) { streamer_ = s; }
+    // Where windows go: the runtime's screen maps onto this host area (Hyprland).
+    void set_area(const HostArea& a) { area_ = a; }
 
     // Presenter (any thread)
     void upsert(const GuestWindow& g, double scale) override;
@@ -42,9 +44,10 @@ private:
         bool popup = false;
         bool shown = false;
         std::string hypr_addr;       // Hyprland's address for it (resizes go through hyprctl)
+        bool addr_pending = false;   // being looked up
     };
     struct Op {
-        enum Kind { Upsert, Destroy, Present, Clip } kind = Upsert;
+        enum Kind { Upsert, Destroy, Present, Clip, Addr } kind = Upsert;
         GuestWindow g;
         double scale = 1;
         uint32_t wid = 0;
@@ -59,7 +62,7 @@ private:
     void do_destroy(uint32_t wid);
     void do_present(uint32_t wid, int w, int h, const std::vector<uint8_t>& px);
     void resize(HostWin& hw, int w, int h);
-    std::string hypr_address(HostWin& hw);
+    void place(HostWin& hw);
     void handle(const SDL_Event& e);
     uint32_t wid_of(SDL_WindowID id) const;
     static SDL_HitTestResult hit_cb(SDL_Window* win, const SDL_Point* pt, void* data);
@@ -73,6 +76,7 @@ private:
     std::map<SDL_WindowID, uint32_t> by_sdl_;     // SDL window -> guest window id
     std::string last_clip_;                        // set by us, from the guest
     uint32_t pointer_win_ = 0;                     // guest window under the pointer
+    HostArea area_;
 };
 
 // SDL scancode -> QEMU qcode (physical key). Ctrl acts as Command, like on Windows.

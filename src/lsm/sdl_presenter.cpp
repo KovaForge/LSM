@@ -102,7 +102,7 @@ SdlPresenter::~SdlPresenter() {
 
 bool SdlPresenter::init(std::string& err) {
     // One app id for every window, so compositor rules (float, no border) can match them.
-    SDL_SetHint(SDL_HINT_APP_ID, "wsm-mac");
+    SDL_SetHint(SDL_HINT_APP_ID, "lsm-mac");
     SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "wayland,x11");
     SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, "1");
     SDL_SetHint(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE, "0");
@@ -142,6 +142,13 @@ void SdlPresenter::apply(Op& op) {
         case Op::Upsert: do_upsert(op.g, op.scale); break;
         case Op::Destroy: do_destroy(op.wid); break;
         case Op::Present: do_present(op.wid, op.w, op.h, op.px); break;
+        case Op::Addr:
+            if (auto it = wins_.find(op.wid); it != wins_.end()) {
+                it->second.hypr_addr = op.text;
+                it->second.addr_pending = false;
+                SDL_SetWindowTitle(it->second.win, (it->second.g.owner.empty() ? "macOS" : it->second.g.owner).c_str());
+            }
+            break;
         case Op::Clip:
             last_clip_ = op.text;
             SDL_SetClipboardText(op.text.c_str());
@@ -237,31 +244,79 @@ void SdlPresenter::do_present(uint32_t wid, int w, int h, const std::vector<uint
         // Shown on its first frame, so nothing appears empty.
         SDL_ShowWindow(hw.win);
         hw.shown = true;
-        if (!hw.popup) { SDL_RaiseWindow(hw.win); resize(hw, w, h); }
+        if (!hw.popup) { SDL_RaiseWindow(hw.win); place(hw); }
     }
 }
 
-// Hyprland ignores a client's own resize of a floating window; the compositor has to do it.
-// The window's address is found once, by giving it a unique title for a moment.
-std::string SdlPresenter::hypr_address(HostWin& hw) {
-    if (!hw.hypr_addr.empty() || !std::getenv("HYPRLAND_INSTANCE_SIGNATURE")) return hw.hypr_addr;
-    const std::string token = "wsm-window-" + std::to_string(hw.g.wid) + "-" + std::to_string(getpid());
-    SDL_SetWindowTitle(hw.win, token.c_str());
-    SDL_SyncWindow(hw.win);
-    for (int i = 0; i < 10 && hw.hypr_addr.empty(); ++i) {
-        std::string out;
-        if (run({"hyprctl", "clients", "-j"}, &out, 3000) == 0) {
-            auto t = out.find("\"title\": \"" + token + "\"");
-            auto a = t == std::string::npos ? t : out.rfind("\"address\": \"", t);
-            if (a != std::string::npos) {
-                a += 12;
-                hw.hypr_addr = out.substr(a, out.find('"', a) - a);
-            }
-        }
-        if (hw.hypr_addr.empty()) sleep_ms(30);
+// Hyprland ignores a client's own resize of a floating window and has no client-side placement,
+// so both go through hyprctl, by the window's address. The address is found once, by giving the
+// window a unique title for a moment; the lookup runs off the main thread, which has to keep
+// handling Wayland events for the window to map at all.
+static void hypr_dispatch(const std::string& addr, const std::string& what) {
+    run({"hyprctl", "dispatch", what.substr(0, what.size() - 2) + ", window = \"address:" + addr + "\" })"}, nullptr, 5000);
+}
+
+static std::string hypr_move(int x, int y) {
+    return "hl.dsp.window.move({ x = " + std::to_string(x) + ", y = " + std::to_string(y) + " })";
+}
+
+static std::string hypr_resize(int w, int h) {
+    return "hl.dsp.window.resize({ x = " + std::to_string(w) + ", y = " + std::to_string(h) + " })";
+}
+
+// Where a window goes: where it is inside macOS (the runtime's screen is the host area plus the
+// hidden menu bar), kept inside the area.
+static void target_pos(const HostArea& a, const GuestWindow& g, int w, int h, int& x, int& y) {
+    x = a.x + g.x;
+    y = a.y + g.y - kMenuBarPt;
+    x = std::max(a.x, std::min(x, a.x + a.w - w));
+    y = std::max(a.y, std::min(y, a.y + a.h - h));
+}
+
+void SdlPresenter::place(HostWin& hw) {
+    if (hw.popup || !std::getenv("HYPRLAND_INSTANCE_SIGNATURE") || hw.addr_pending) return;
+    int w = 0, h = 0;
+    SDL_GetWindowSize(hw.win, &w, &h);
+    w = hw.tw ? hw.tw : w;
+    h = hw.th ? hw.th : h;
+    int x = 0, y = 0;
+    const bool move = area_.ok;
+    if (move) target_pos(area_, hw.g, w, h, x, y);
+    if (!hw.hypr_addr.empty()) {
+        std::string addr = hw.hypr_addr;
+        std::thread([addr, move, x, y, w, h] {
+            hypr_dispatch(addr, hypr_resize(w, h));
+            if (move) hypr_dispatch(addr, hypr_move(x, y));
+        }).detach();
+        return;
     }
-    SDL_SetWindowTitle(hw.win, (hw.g.owner.empty() ? "macOS" : hw.g.owner).c_str());
-    return hw.hypr_addr;
+    hw.addr_pending = true;
+    const uint32_t wid = hw.g.wid;
+    const std::string token = "lsm-window-" + std::to_string(wid) + "-" + std::to_string(getpid());
+    SDL_SetWindowTitle(hw.win, token.c_str());
+    std::thread([this, wid, token, move, x, y, w, h] {
+        std::string addr;
+        for (int i = 0; i < 60 && addr.empty(); ++i) {
+            std::string out;
+            if (run({"hyprctl", "clients", "-j"}, &out, 3000) == 0) {
+                auto t = out.find("\"title\": \"" + token + "\"");
+                auto a = t == std::string::npos ? t : out.rfind("\"address\": \"", t);
+                if (a != std::string::npos) { a += 12; addr = out.substr(a, out.find('"', a) - a); }
+            }
+            if (addr.empty()) sleep_ms(50);
+        }
+        if (!addr.empty()) {
+            hypr_dispatch(addr, hypr_resize(w, h));
+            if (move) hypr_dispatch(addr, hypr_move(x, y));
+        } else {
+            log_line("sdl", "Hyprland didn't list window " + std::to_string(wid) + "; it stays where Hyprland put it");
+        }
+        Op o;
+        o.kind = Op::Addr;
+        o.wid = wid;
+        o.text = addr;
+        push(std::move(o));
+    }).detach();
 }
 
 void SdlPresenter::resize(HostWin& hw, int w, int h) {
@@ -269,13 +324,9 @@ void SdlPresenter::resize(HostWin& hw, int w, int h) {
     SDL_GetWindowSize(hw.win, &cw, &ch);
     if (cw == w && ch == h) return;
     SDL_SetWindowSize(hw.win, w, h);   // compositors that honour it
-    if (hw.popup || !hw.shown) return;
-    std::string addr = hypr_address(hw);
-    if (addr.empty()) return;
-    std::thread([addr, w, h] {
-        run({"hyprctl", "dispatch", "hl.dsp.window.resize({ x = " + std::to_string(w) + ", y = " + std::to_string(h) +
-                                         ", window = \"address:" + addr + "\" })"}, nullptr, 5000);
-    }).detach();
+    if (hw.popup || hw.hypr_addr.empty()) return;
+    std::string addr = hw.hypr_addr;
+    std::thread([addr, w, h] { hypr_dispatch(addr, hypr_resize(w, h)); }).detach();
 }
 
 uint32_t SdlPresenter::wid_of(SDL_WindowID id) const {

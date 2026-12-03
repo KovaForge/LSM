@@ -68,6 +68,13 @@ for k in DidSeeAccessibility DidSeeActivationLock DidSeeAppStore DidSeeAppearanc
     defaults write "$SA" "$k" -bool true
 done
 [ -n "$VER" ] && defaults write "$SA" DidSeeNewFeaturesProductVersion -string "$VER"
+# Tahoe also records each screen as LastSeen<Screen>ProductVersion; without these, every login
+# starts the per-user Setup Assistant (-MiniBuddyYes) again.
+if [ -n "$VER" ]; then
+    for k in AgeRangeSelection Cloud Diagnostics Intelligence NewFeatures Siri StorageServices Sync iCloudStorageServices; do
+        defaults write "$SA" "LastSeen${k}ProductVersion" -string "$VER"
+    done
+fi
 defaults write "$SA" LastSeenCloudProductVersion -string 99
 defaults write "$SA" LastSeenBuddyBuildVersion -string 99Z999
 defaults write "$SA" GestureMovieSeen none

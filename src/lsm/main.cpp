@@ -1,13 +1,13 @@
-// wsm — WSM on Linux: macOS apps as Linux desktop windows.
+// lsm — LSM, the Linux Subsystem for macOS: macOS apps as Linux desktop windows.
 //
-//   wsm doctor                     checks this host and the runtime
-//   wsm setup --accept-license     downloads macOS from Apple and sets up the runtime (unattended)
-//   wsm run [app ...]              starts the runtime and shows its app windows (stays running)
-//   wsm open <app>                 opens a Mac app (bundle id, name or /path) in the running session
-//   wsm install <file>             installs a .dmg/.pkg/.zip/.app into the runtime
-//   wsm desktop <bundle> [name]    adds a launcher entry for a Mac app
-//   wsm shell [command]            a shell (or one command) inside the runtime
-//   wsm stop                       shuts the runtime down
+//   lsm doctor                     checks this host and the runtime
+//   lsm setup --accept-license     downloads macOS from Apple and sets up the runtime (unattended)
+//   lsm run [app ...]              starts the runtime and shows its app windows (stays running)
+//   lsm open <app>                 opens a Mac app (bundle id, name or /path) in the running session
+//   lsm install <file>             installs a .dmg/.pkg/.zip/.app into the runtime
+//   lsm desktop <bundle> [name]    adds a launcher entry for a Mac app
+//   lsm shell [command]            a shell (or one command) inside the runtime
+//   lsm stop                       shuts the runtime down
 #include "provision.hpp"
 #include "qmp.hpp"
 #include "sdl_presenter.hpp"
@@ -32,7 +32,7 @@ namespace {
 const std::string kVm = "wsm-default";
 constexpr int kSshPort = 2222;
 
-std::string sock_path() { return wsm_root() + "/wsm.sock"; }
+std::string sock_path() { return wsm_root() + "/lsm.sock"; }
 
 int reims(const std::string& a1, const std::vector<std::string>& rest = {}, std::string* out = nullptr) {
     std::vector<std::string> argv{reims_ctl_bin(), a1};
@@ -51,8 +51,28 @@ bool ssh_ready(int timeout_ms = 15000) {
 // WSM's QEMU options (port of RuntimeHost::apply_profile): frames pushed by QEMU's VNC server,
 // zero writes stored as nothing, two QMP sockets of WSM's own (input, frame capture), and no
 // window for macOS's own screen once it is set up.
+// The runtime's screen in points, so macOS sizes and places windows for the host's monitor:
+// $WSM_RESOLUTION (WxH), else the monitor's usable area plus macOS's (hidden) menu bar.
+std::string wanted_resolution(const HostArea& a) {
+    if (!env("RESOLUTION").empty()) return env("RESOLUTION");
+    if (!a.ok) return {};
+    return std::to_string(a.w & ~7) + "x" + std::to_string((a.h + kMenuBarPt) & ~1);
+}
+
+std::string current_resolution() {
+    std::string toml = read_file(vm_dir(kVm) + "/vm.toml");
+    auto p = toml.find("resolution = \"");
+    if (p == std::string::npos) return {};
+    p += 14;
+    return toml.substr(p, toml.find('"', p) - p);
+}
+
 void apply_profile() {
     const std::string d = vm_dir(kVm);
+    if (std::string want = wanted_resolution(host_area()); !want.empty() && want != current_resolution()) {
+        log_line("lsm", "macOS's screen: " + want + " (fits the host monitor)");
+        reims("set", {kVm, "--resolution", want});
+    }
     std::string toml = read_file(d + "/vm.toml");
     if (fs::exists(wsm_root() + "/runtime-ready") && toml.find("REIMS_VGPU_WINDOW = \"0\"") == std::string::npos)
         reims("set", {kVm, "--env", "REIMS_VGPU_WINDOW=0"});
@@ -63,12 +83,22 @@ void apply_profile() {
 
 bool ensure_running() {
     if (!fs::exists(vm_dir(kVm) + "/vm.toml")) {
-        std::cerr << "The macOS runtime isn't set up yet. Run: wsm setup --accept-license\n";
+        std::cerr << "The macOS runtime isn't set up yet. Run: lsm setup --accept-license\n";
         return false;
+    }
+    // A runtime started for another monitor size: start it again at this one's.
+    if (vm_running()) {
+        std::string want = wanted_resolution(host_area());
+        if (!want.empty() && want != current_resolution() && env("KEEP_RESOLUTION").empty()) {
+            log_line("lsm", "restarting macOS for this monitor (" + want + "); LSM_KEEP_RESOLUTION=1 skips this");
+            std::string r;
+            QmpClient(vm_dir(kVm) + "/qmp.sock").execute("{\"execute\":\"cont\"}", r);
+            reims("stop", {kVm});
+        }
     }
     if (!vm_running()) {
         apply_profile();
-        log_line("wsm", "starting the macOS runtime");
+        log_line("lsm", "starting the macOS runtime");
         std::string out;
         if (reims("start", {kVm}, &out) != 0) { std::cerr << out << "\nThe macOS runtime didn't start.\n"; return false; }
     } else {
@@ -122,7 +152,7 @@ int listen_control() {
     return s;
 }
 
-// Sends a request to a running `wsm run`. Returns false when none is running.
+// Sends a request to a running `lsm run`. Returns false when none is running.
 bool request(const std::string& line, std::string& reply) {
     int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     sockaddr_un a{};
@@ -146,9 +176,10 @@ int cmd_run(const std::vector<std::string>& apps) {
         for (auto& a : apps) { reply.clear(); request("open " + a, reply); std::cout << a << ": " << reply << "\n"; }
         return 0;
     }
-    if (!fs::exists(guest_key())) { std::cerr << "No runtime key; run: wsm setup --accept-license\n"; return 1; }
+    if (!fs::exists(guest_key())) { std::cerr << "No runtime key; run: lsm setup --accept-license\n"; return 1; }
     if (!ensure_running()) return 1;
     SdlPresenter view;
+    view.set_area(host_area());
     std::string err;
     if (!view.init(err)) { std::cerr << "SDL: " << err << "\n"; return 1; }
     Streamer st(view, kVm, kSshPort);
@@ -162,11 +193,11 @@ int cmd_run(const std::vector<std::string>& apps) {
             for (int i = 0; i < 3000 && !st.watching(); ++i) sleep_ms(100);
             for (auto& a : apps) {
                 std::string e;
-                if (!st.launch_app(a, e)) log_line("wsm", "couldn't open " + a + ": " + e);
+                if (!st.launch_app(a, e)) log_line("lsm", "couldn't open " + a + ": " + e);
             }
         }).detach();
     }
-    log_line("wsm", "waiting for macOS (first start can take a minute); Ctrl+C to quit (the runtime keeps running)");
+    log_line("lsm", "waiting for macOS (first start can take a minute); Ctrl+C to quit (the runtime keeps running)");
     view.loop();
     if (ls >= 0) { shutdown(ls, SHUT_RDWR); close(ls); }
     if (srv.joinable()) srv.detach();
@@ -198,13 +229,13 @@ int cmd_doctor() {
     all &= line(rc, "reims-ctl (" + reims_ctl_bin() + ")", "install reims-vgpu: scripts/install-ctl.sh");
     all &= line(fs::exists(guest_scripts_dir() + "/provision/wsm-offline-setup.sh"), "guest scripts (" + guest_scripts_dir() + ")");
     bool made = fs::exists(vm_dir(kVm) + "/vm.toml");
-    line(made, "runtime created (" + vm_dir(kVm) + ")", "wsm setup --accept-license");
-    line(fs::exists(wsm_root() + "/runtime-ready"), "macOS installed and set up for WSM", "wsm setup --accept-license");
+    line(made, "runtime created (" + vm_dir(kVm) + ")", "lsm setup --accept-license");
+    line(fs::exists(wsm_root() + "/runtime-ready"), "macOS installed and set up for WSM", "lsm setup --accept-license");
     bool up = vm_running();
-    line(up, "runtime running", "wsm run");
-    if (up) line(ssh_ready(), "macOS reachable over SSH", "wait for it to boot, or: wsm setup --repair");
+    line(up, "runtime running", "lsm run");
+    if (up) line(ssh_ready(), "macOS reachable over SSH", "wait for it to boot, or: lsm setup --repair");
     std::string reply;
-    line(request("status", reply), "window session (wsm run) active");
+    line(request("status", reply), "window session (lsm run) active");
     if (rc) { std::cout << "\nreims-ctl doctor:\n"; run({reims_ctl_bin(), "doctor"}, &out, 60000); std::cout << out; }
     return all ? 0 : 1;
 }
@@ -250,25 +281,25 @@ int cmd_desktop(const std::string& bundle, std::string name) {
     exe[n] = 0;
     std::string file = apps + "/wsm-" + bundle + ".desktop";
     write_file(file,
-               "[Desktop Entry]\nType=Application\nName=" + name + "\nComment=macOS app (WSM)\nExec=" + std::string(exe) +
-                   " open " + bundle + "\nIcon=" + wsm_root() + "/icons/" + bundle + ".png\nCategories=Utility;\nStartupWMClass=wsm-mac\n");
+               "[Desktop Entry]\nType=Application\nName=" + name + "\nComment=macOS app (LSM)\nExec=" + std::string(exe) +
+                   " open " + bundle + "\nIcon=" + wsm_root() + "/icons/" + bundle + ".png\nCategories=Utility;\nStartupWMClass=lsm-mac\n");
     std::cout << "wrote " << file << "\n";
     return 0;
 }
 
 void usage() {
     std::cout <<
-        "wsm — macOS apps as Linux desktop windows\n\n"
-        "  wsm doctor                     check this host and the runtime\n"
-        "  wsm setup --accept-license     download macOS from Apple and set it up (unattended, ~1-2 h)\n"
-        "  wsm setup --repair             only redo the account/SSH/auto-login step\n"
-        "  wsm run [app ...]              start the runtime and show its app windows\n"
-        "  wsm open <app>                 open a Mac app: bundle id (com.apple.Safari), name, or /path\n"
-        "  wsm install <file>             install a .dmg/.pkg/.zip/.app into the runtime\n"
-        "  wsm desktop <bundle> [name]    add a launcher entry for a Mac app\n"
-        "  wsm shell [command]            shell (or one command) inside the runtime\n"
-        "  wsm stop                       shut the runtime down\n\n"
-        "By using `wsm setup --accept-license` you accept Apple's macOS Software License Agreement\n"
+        "lsm — Linux Subsystem for macOS: macOS apps as Linux desktop windows\n\n"
+        "  lsm doctor                     check this host and the runtime\n"
+        "  lsm setup --accept-license     download macOS from Apple and set it up (unattended, ~1-2 h)\n"
+        "  lsm setup --repair             only redo the account/SSH/auto-login step\n"
+        "  lsm run [app ...]              start the runtime and show its app windows\n"
+        "  lsm open <app>                 open a Mac app: bundle id (com.apple.Safari), name, or /path\n"
+        "  lsm install <file>             install a .dmg/.pkg/.zip/.app into the runtime\n"
+        "  lsm desktop <bundle> [name]    add a launcher entry for a Mac app\n"
+        "  lsm shell [command]            shell (or one command) inside the runtime\n"
+        "  lsm stop                       shut the runtime down\n\n"
+        "By using `lsm setup --accept-license` you accept Apple's macOS Software License Agreement\n"
         "(https://www.apple.com/legal/sla/). Run macOS only on hardware its license allows.\n";
 }
 
@@ -285,10 +316,10 @@ int main(int argc, char** argv) {
         if (!rest.empty() && rest[0] == "--repair") return p.repair_first_boot() ? 0 : 1;
         if (rest.empty() || rest[0] != "--accept-license") {
             std::cerr << "Setup downloads macOS from Apple and installs it. Read Apple's macOS Software License\n"
-                         "Agreement (https://www.apple.com/legal/sla/) and run: wsm setup --accept-license\n";
+                         "Agreement (https://www.apple.com/legal/sla/) and run: lsm setup --accept-license\n";
             return 2;
         }
-        write_file(wsm_root() + "/license-acceptance", "Apple macOS Software License Agreement accepted via `wsm setup --accept-license`\n");
+        write_file(wsm_root() + "/license-acceptance", "Apple macOS Software License Agreement accepted via `lsm setup --accept-license`\n");
         return p.run() ? 0 : 1;
     }
     if (cmd == "run") return cmd_run(rest);

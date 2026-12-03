@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cmath>
 #include <climits>
 #include <cstring>
 #include <filesystem>
@@ -32,17 +33,20 @@ const char* kWindowScript = R"JXA(
 ObjC.import('CoreGraphics'); ObjC.import('AppKit');
 var so = $.NSFileHandle.fileHandleWithStandardOutput;
 function out(s) { so.writeData($(s + "\n").dataUsingEncoding($.NSUTF8StringEncoding)); }
-// Right after boot, before the login session has a screen, there is no main screen yet.
-for (var tries = 0; tries < 120 && (!$.NSScreen.mainScreen || $.NSScreen.mainScreen.isNil()); tries++) { out("K"); delay(1); }
-// The runtime's desktop is one flat colour; the host turns it transparent in window corners.
+function screenFrame() { try { if ($.NSScreen.screens.count > 0) { var fr = $.NSScreen.mainScreen.frame; if (fr && fr.size && fr.size.width > 0) return fr; } } catch (e) {} return null; }
+// AppKit keeps the screen list it first saw, so before the login session has a screen this
+// process never sees one: say so and quit; the host connects again shortly.
+if (!screenFrame()) { out("N"); ObjC.import('stdlib'); $.exit(0); }
+// The runtime's desktop is one flat dark navy, a colour no neutral (dark-mode) UI uses, so the host
+// can tell it from window pixels when it measures and cuts the rounded corners.
 try {
-  var dir = "/Users/wsm/Library/Application Support/WSM", png = dir + "/backdrop.png";
+  var dir = "/Users/wsm/Library/Application Support/WSM", png = dir + "/backdrop-navy.png";
   var fm = $.NSFileManager.defaultManager;
   fm.createDirectoryAtPathWithIntermediateDirectoriesAttributesError(dir, true, $(), null);
   if (!fm.fileExistsAtPath(png)) {
     var rep = $.NSBitmapImageRep.alloc.initWithBitmapDataPlanesPixelsWidePixelsHighBitsPerSampleSamplesPerPixelHasAlphaIsPlanarColorSpaceNameBytesPerRowBitsPerPixel(
       null, 8, 8, 8, 3, false, false, "NSDeviceRGBColorSpace", 0, 0);
-    var c = $.NSColor.colorWithDeviceRedGreenBlueAlpha(18/255, 20/255, 22/255, 1);
+    var c = $.NSColor.colorWithDeviceRedGreenBlueAlpha(16/255, 18/255, 48/255, 1);
     for (var y = 0; y < 8; y++) for (var x = 0; x < 8; x++) rep.setColorAtXY(c, x, y);
     rep.representationUsingTypeProperties(4 /* PNG */, $()).writeToFileAtomically(png, true);
   }
@@ -50,7 +54,7 @@ try {
   var cur = ws.desktopImageURLForScreen(sc);
   if (!cur || cur.isNil() || ObjC.unwrap(cur.path) != png) ws.setDesktopImageURLForScreenOptionsError(u, sc, $(), null);
 } catch (e) {}
-var f = $.NSScreen.mainScreen.frame;
+var f = screenFrame() || $.NSScreen.mainScreen.frame;
 out("S " + Math.round(f.size.width) + " " + Math.round(f.size.height));
 var skip = {"Window Server":1,"Dock":1,"SystemUIServer":1,"Control Center":1,"Spotlight":1,
   "Notification Center":1,"NotificationCenter":1,"WindowManager":1,"Wallpaper":1,"loginwindow":1,
@@ -90,30 +94,48 @@ while (true) {
 }
 )JXA";
 
-// Makes the runtime's flat desktop colour transparent inside a window's corner squares and
-// un-blends the anti-aliased edge, so the window keeps macOS's rounded shape. Premultiplied BGRA.
-void cut_corners(uint8_t* px, int w, int h, const uint8_t key[3]) {
-    int R = std::min(40, std::min(w, h) / 3);
-    if (R < 4) return;
-    auto dist = [](const uint8_t* a, const uint8_t* k) {
-        return std::max(std::abs(a[0] - k[0]), std::max(std::abs(a[1] - k[1]), std::abs(a[2] - k[2])));
+// A corner over the desktop shows the backdrop colour from the window's edge inward; the run's
+// length along the top row gives the corner radius (a circle of radius R leaves about
+// R - sqrt(R) there). 0 when neither top corner shows the desktop.
+int measure_radius(const uint8_t* px, int w, int h, const uint8_t key[3]) {
+    if (w < 64 || h < 64) return 0;
+    auto is_key = [&](int x, int y) {
+        const uint8_t* p = px + (static_cast<size_t>(y) * w + x) * 4;
+        return std::abs(p[0] - key[0]) <= 12 && std::abs(p[1] - key[1]) <= 12 && std::abs(p[2] - key[2]) <= 12;
     };
+    for (int side = 0; side < 2; ++side) {
+        int run = 0;
+        while (run < 48 && is_key(side ? w - 1 - run : run, 0)) ++run;
+        // Also the left/right column, so a window whose top row is merely dark isn't misread.
+        int col = 0;
+        while (col < 48 && is_key(side ? w - 1 : 0, col)) ++col;
+        if (run >= 3 && run < 48 && std::abs(run - col) <= 3) return static_cast<int>(run + std::sqrt(run) + 0.5);
+    }
+    return 0;
+}
+
+// Cuts the window's rounded corners (radius R) out of its rectangle, premultiplied BGRA. The shape
+// is geometric, so pixels inside the curve are never touched (a dark-mode button there once
+// matched the backdrop colour and vanished), and whatever shows behind a corner in the runtime
+// (the desktop, or another app's window) goes. Only the 1 px edge is un-blended from the
+// backdrop colour, which is what's behind a corner most of the time.
+void shape_corners(uint8_t* px, int w, int h, int R, const uint8_t key[3]) {
+    if (R < 2 || R * 2 > std::min(w, h)) return;
+    const double r = R;
     const int cx[4] = {0, w - R, 0, w - R}, cy[4] = {0, 0, h - R, h - R};
     for (int c = 0; c < 4; ++c) {
-        int rx = (c & 1) ? w - R - 1 : R, ry = (c & 2) ? h - R - 1 : R;
-        const uint8_t* ref = px + (static_cast<size_t>(ry) * w + rx) * 4;
-        int D = dist(ref, key);
+        const double ox = (c & 1) ? w - r : r, oy = (c & 2) ? h - r : r;   // circle centre
         for (int y = cy[c]; y < cy[c] + R; ++y) {
             uint8_t* p = px + (static_cast<size_t>(y) * w + cx[c]) * 4;
-            for (int x = 0; x < R; ++x, p += 4) {
-                int d = dist(p, key);
-                if (d >= D && D > 0) continue;
-                if (D < 24) { if (d <= 3) { p[0] = p[1] = p[2] = p[3] = 0; } continue; }
-                double a = static_cast<double>(d) / D;
-                if (a < 0.02) { p[0] = p[1] = p[2] = p[3] = 0; continue; }
+            for (int x = cx[c]; x < cx[c] + R; ++x, p += 4) {
+                const double dx = x + 0.5 - ox, dy = y + 0.5 - oy;
+                if (((c & 1) ? dx < 0 : dx > 0) || ((c & 2) ? dy < 0 : dy > 0)) continue;   // inside
+                const double a = r - std::sqrt(dx * dx + dy * dy) + 0.5;                   // coverage
+                if (a >= 1) continue;
+                if (a <= 0) { p[0] = p[1] = p[2] = p[3] = 0; continue; }
                 for (int k = 0; k < 3; ++k) {
                     double v = p[k] - (1.0 - a) * key[k];
-                    p[k] = static_cast<uint8_t>(v < 0 ? 0 : (v > 255 ? 255 : v));
+                    p[k] = static_cast<uint8_t>(v < 0 ? 0 : (v > 255 ? 255 : v + 0.5));
                 }
                 p[3] = static_cast<uint8_t>(a * 255.0 + 0.5);
             }
@@ -269,9 +291,9 @@ std::string Streamer::debug_json() const {
     return o.str();
 }
 
-// The host's keyboard layout (XKB name): $WSM_KEYBOARD, else /etc/vconsole.conf's XKBLAYOUT.
+// The host's keyboard layout (XKB name): $LSM_KEYBOARD, else /etc/vconsole.conf's XKBLAYOUT.
 static std::string host_layout() {
-    if (const char* e = std::getenv("WSM_KEYBOARD"); e && *e) return e;
+    if (std::string e = env("KEYBOARD"); !e.empty()) return e;
     std::string conf = read_file("/etc/vconsole.conf");
     auto p = conf.find("XKBLAYOUT=");
     if (p == std::string::npos) return "us";
@@ -296,6 +318,14 @@ void Streamer::after_connect() {
     // Runtime profile (idle services off, etc.); best effort, once per connection.
     std::thread([this] {
         quick("mkdir -p ~/Library/Caches/WSM/icons ~/Library/Caches/WSM/inbox", nullptr, 15000);
+        // An account made offline has no SecureToken; Tahoe then starts its per-user Setup Assistant
+        // (FileVault, Apple Account, ...) at every login until one is granted. The only user with
+        // none yet may grant itself one.
+        std::string pw = read_file(root_ + "/guest/password");
+        while (!pw.empty() && (pw.back() == '\n' || pw.back() == '\r')) pw.pop_back();
+        if (!pw.empty())
+            quick("sysadminctl -secureTokenStatus wsm 2>&1 | grep -q ENABLED || sudo -n sysadminctl -secureTokenOn wsm -password " +
+                  sh_quote(pw) + " -adminUser wsm -adminPassword " + sh_quote(pw) + " >/dev/null 2>&1", nullptr, 30000);
         // Keys go in as physical positions, so macOS has to use the host's layout.
         const std::string id = mac_layout(host_layout());
         std::string out;
@@ -361,6 +391,8 @@ void Streamer::watch_loop() {
                 } else if (line.rfind("W", 0) == 0) {
                     last_list = line.size() > 2 ? line.substr(2) : std::string();
                     apply_window_list(last_list);
+                } else if (line == "N") {
+                    break;   // no login screen yet (just booted): connect again shortly
                 } else if (line == "K") {
                     apply_window_list(last_list);
                 } else if (!line.empty()) {
@@ -529,12 +561,13 @@ void Streamer::vnc_loop() {
 
         timeval tv{3, 0};
         setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        int64_t last_full_req = now_ms();
         std::vector<uint8_t> row;
         while (ok && running_.load() && watching_.load()) {
             uint8_t type = 0;
             bool to = false;
             if (!sock_read(s, &type, 1, &to)) {
-                if (to) continue;   // nothing changed
+                if (to) { last_full_req = now_ms(); ok = request(false); continue; }   // quiet: resync
                 break;
             }
             if (type == 0) {   // FramebufferUpdate
@@ -573,7 +606,10 @@ void Streamer::vnc_loop() {
                 }
                 cap_kick_.store(true);
                 cap_cv_.notify_one();
-                ok = request(true);
+                // QEMU only sends areas it was told changed, and some GPU-drawn updates never are
+                // (a button's hover state stayed stale for good). A full frame every 2 s resyncs.
+                if (now_ms() - last_full_req > 2000) { last_full_req = now_ms(); ok = request(false); }
+                else ok = request(true);
             } else if (type == 1) {   // SetColourMapEntries
                 if (!sock_read(s, b, 5)) break;
                 std::vector<uint8_t> skip(static_cast<size_t>(be16(b + 3)) * 6);
@@ -601,7 +637,7 @@ void Streamer::capture_loop() {
     std::map<uint32_t, std::vector<uint8_t>> prev, clean;
     std::map<uint32_t, std::tuple<int, int, int, int>> prev_geom;
     std::set<uint32_t> redo;
-    uint8_t key[3] = {22, 20, 18};   // BGR of the backdrop colour
+    uint8_t key[3] = {48, 18, 16};   // BGR of the backdrop colour
     int64_t last_full = 0;
     double last_scale = 0;
     while (running_.load()) {
@@ -675,7 +711,7 @@ void Streamer::capture_loop() {
             }
         }
 
-        struct Out { uint32_t wid; int pw, ph; std::vector<uint8_t> px; };
+        struct Out { uint32_t wid; int pw, ph; std::vector<uint8_t> px; int radius; int layer; };
         std::vector<Out> outs;
         for (const Win& g : list) {
             int px = static_cast<int>(g.x * sx), py = static_cast<int>(g.y * sy);
@@ -703,7 +739,7 @@ void Streamer::capture_loop() {
                 ox0 = std::max(ox0, 0); oy0 = std::max(oy0, 0); ox1 = std::min(ox1, pw); oy1 = std::min(oy1, ph);
                 if (ox0 < ox1 && oy0 < oy1) cover.push_back({ox0, oy0, ox1, oy1});
             }
-            Out o{g.wid, pw, ph, {}};
+            Out o{g.wid, pw, ph, {}, g.radius, g.layer};
             o.px.resize(static_cast<size_t>(pw) * ph * 4);
             const size_t stride = static_cast<size_t>(pw) * 4;
             for (int r = 0; r < ph; ++r) {
@@ -733,7 +769,12 @@ void Streamer::capture_loop() {
 
         for (Out& o : outs) {
             for (size_t i = 3; i < o.px.size(); i += 4) o.px[i] = 255;
-            cut_corners(o.px.data(), o.pw, o.ph, key);
+            if (int r = measure_radius(o.px.data(), o.pw, o.ph, key); r && r != o.radius) {
+                o.radius = r;
+                std::lock_guard<std::mutex> lk(mu_);
+                if (auto w = wins_.find(o.wid); w != wins_.end()) w->second.radius = r;
+            }
+            shape_corners(o.px.data(), o.pw, o.ph, o.radius ? o.radius : (o.layer == 0 ? 16 : 8), key);
             auto& last = prev[o.wid];
             if (last == o.px) continue;   // unchanged
             // The yellow (minimize) title-bar button, for hit tests.

@@ -81,6 +81,7 @@ private:
         int64_t changed_ms = 0;
         int missing = 0;
         int min_x = 49, min_y = 26;   // macOS minimize button centre, window px
+        int radius = 0;               // corner radius (px), measured where a corner shows the desktop
         bool created = false;
     };
     struct Frame { int w = 0, h = 0; std::vector<uint8_t> px; };

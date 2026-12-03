@@ -16,8 +16,10 @@ std::string b64_decode(const std::string& in);
 // Single-quotes s for /bin/sh.
 std::string sh_quote(const std::string& s);
 
-// WSM's own files: $WSM_ROOT, else $XDG_DATA_HOME/wsm (~/.local/share/wsm).
+// LSM's own files: $LSM_ROOT, else $XDG_DATA_HOME/lsm (~/.local/share/lsm).
 std::string wsm_root();
+// $LSM_<name>, else the older $WSM_<name>; empty when neither is set.
+std::string env(const char* name);
 // reims-ctl's binary: $REIMS_CTL, else ~/.cargo/bin/reims-ctl, else reims-ctl on PATH.
 std::string reims_ctl_bin();
 // The runtime's VM folder: ~/.local/share/reims-ctl/vms/<vm>.
@@ -52,5 +54,17 @@ std::string read_file(const std::string& path);
 bool write_file(const std::string& path, const std::string& data, int mode = 0644);
 
 void log_line(const std::string& tag, const std::string& msg);
+
+// The host monitor macOS is fitted to: its usable area (minus bars) in global desktop
+// coordinates. Hyprland: $LSM_MONITOR or the largest monitor; elsewhere: unknown (ok = false).
+struct HostArea {
+    bool ok = false;
+    std::string name;
+    int x = 0, y = 0, w = 0, h = 0;
+};
+HostArea host_area();
+// macOS's menu bar (points). WSM doesn't show it, so the runtime's screen is the host area plus
+// this much, and a window at the runtime's top edge lands at the host area's top edge.
+constexpr int kMenuBarPt = 30;
 
 } // namespace wsm::lnx
