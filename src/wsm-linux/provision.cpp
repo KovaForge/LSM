@@ -178,6 +178,26 @@ bool Provisioner::terminal_visible() const {
     return n && hit * 20 > n;
 }
 
+// 0 = not a UI yet: mostly black (Apple logo, progress bar) or a plain screen. Recovery has a
+// gradient, a window and icons. Otherwise a hash of the screen, to see when it stops changing.
+bool Provisioner::ui_signature(uint64_t& sig) const {
+    std::vector<uint8_t> px; int w = 0, h = 0;
+    if (!screen(px, w, h)) return false;
+    uint64_t s = 1469598103934665603ull; size_t lit = 0, n = 0;
+    std::vector<bool> seen(4096, false);
+    int colours = 0;
+    for (int y = 0; y < h; y += 8)
+        for (int x = 0; x < w; x += 8, ++n) {
+            const uint8_t* p = &px[(static_cast<size_t>(y) * w + x) * 3];
+            s = (s ^ (p[0] >> 3) ^ ((p[1] >> 3) << 5) ^ ((p[2] >> 3) << 10)) * 1099511628211ull;
+            if (p[0] + p[1] + p[2] > 60) ++lit;
+            int q = (p[0] >> 4) << 8 | (p[1] >> 4) << 4 | (p[2] >> 4);
+            if (!seen[q]) { seen[q] = true; ++colours; }
+        }
+    sig = (n && lit * 20 > n && colours >= 24) ? s : 0;
+    return true;
+}
+
 bool Provisioner::open_recovery_terminal() {
     QmpClient q(vm_dir_ + "/qmp.sock");
     for (int attempt = 0; attempt < 4; ++attempt) {
@@ -218,10 +238,15 @@ bool Provisioner::step_create() {
 bool Provisioner::step_boot_recovery() {
     say("Starting the macOS installer");
     if (!vm_running() && reims("start " + vm_) != 0) return fail("The macOS installer didn't start.");
-    for (int t = 0;; t += 5) {
-        if (lit_fraction() > 0.02) { sleep_ms(15000); break; }
+    // Recovery's UI, drawn and unchanged for 15 s (the Apple logo and progress bar don't count).
+    uint64_t prev = 0;
+    for (int t = 0, still = 0; still < 3; t += 5) {
+        if (t >= 900) return fail("The macOS installer didn't finish starting within 15 minutes.");
         sleep_ms(5000);
-        if (t >= 600) return fail("The macOS installer didn't finish starting within 10 minutes.");
+        uint64_t sig = 0;
+        if (!ui_signature(sig) || sig == 0) { still = 0; prev = 0; continue; }
+        still = sig == prev ? still + 1 : 0;
+        prev = sig;
     }
     if (!open_recovery_terminal()) return fail("WSM couldn't take control of the macOS installer.");
     return true;
@@ -257,19 +282,23 @@ bool Provisioner::step_install() {
     say("Installing macOS (this takes a while; the PC stays usable)");
     guest_shell(pick_target + " && A=$(ls -d \"$V\"/Applications/Install\\ macOS*.app | head -1) && "
                 "\"$A/Contents/Resources/startosinstall\" --agreetolicense --volume \"$V\"");
+    write_file(root_ + "/install-started", "startosinstall\n");
     return true;
 }
 
-bool Provisioner::step_wait_first_boot() {
+bool Provisioner::step_wait_first_boot(bool resumed) {
     // startosinstall restarts several times. Progress is the disk's growth; done is the first
     // boot that stays up with the disk quiet.
     uint64_t start = disk_bytes(), last = start;
     int64_t quiet_since = now_ms();
     int last_pct = -1;
+    bool restarted = resumed;   // a resumed run: the runtime was started again already
+    const uint64_t min_growth = resumed ? 0 : 6ull * 1024 * 1024 * 1024;
     for (int t = 0; t < 4 * 3600; t += 20) {
         sleep_ms(20000);
         if (!vm_running()) {
             say("the runtime stopped during the install; starting it again");
+            restarted = true;
             reims("start " + vm_);
             continue;
         }
@@ -277,7 +306,14 @@ bool Provisioner::step_wait_first_boot() {
         int pct = static_cast<int>(std::min(100.0, 100.0 * static_cast<double>(now - start) / (14.0 * 1024 * 1024 * 1024)));
         if (pct / 10 != last_pct / 10) { last_pct = pct; say("install progress ~" + std::to_string(pct) + "%"); }
         if (now != last) { last = now; quiet_since = now_ms(); }
-        if (now - start > 6ull * 1024 * 1024 * 1024 && now_ms() - quiet_since > 240000 && lit_fraction() > 0.05) return true;
+        // A black screen is a restart: startosinstall's "Preparing" ends with one. Before that,
+        // the disk goes quiet too (fast hosts finish copying minutes before the restart), so
+        // done needs a restart seen, Recovery's Terminal gone, and a lit, quiet screen.
+        double lit = lit_fraction();
+        if (lit >= 0 && lit < 0.01 && !restarted) { restarted = true; say("the installer restarted the runtime"); }
+        if (restarted && now - start >= min_growth && now_ms() - quiet_since > 240000 && lit > 0.05 &&
+            !terminal_visible())
+            return true;
     }
     return fail("Installing macOS took longer than 4 hours and was stopped.");
 }
@@ -342,23 +378,7 @@ bool Provisioner::boot_into_recovery() {
         }
         q.key_events(false, {"meta_l"});
         // Wait until Recovery's UI is lit and has stopped changing, then open Terminal.
-        auto signature = [&](uint64_t& sig) {
-            std::vector<uint8_t> px; int w = 0, h = 0;
-            if (!screen(px, w, h)) return false;
-            uint64_t s = 1469598103934665603ull; size_t lit = 0, n = 0;
-            std::vector<bool> seen(4096, false);
-            int colours = 0;
-            for (int y = 0; y < h; y += 8)
-                for (int x = 0; x < w; x += 8, ++n) {
-                    const uint8_t* p = &px[(static_cast<size_t>(y) * w + x) * 3];
-                    s = (s ^ (p[0] >> 3) ^ ((p[1] >> 3) << 5) ^ ((p[2] >> 3) << 10)) * 1099511628211ull;
-                    if (p[0] + p[1] + p[2] > 60) ++lit;
-                    int qq = (p[0] >> 4) << 8 | (p[1] >> 4) << 4 | (p[2] >> 4);
-                    if (!seen[qq]) { seen[qq] = true; ++colours; }
-                }
-            sig = (n && lit * 20 > n && colours >= 24) ? s : 0;
-            return true;
-        };
+        auto signature = [&](uint64_t& sig) { return ui_signature(sig); };
         uint64_t prev = 0;
         int settled = 0;
         bool opened = false;
@@ -475,11 +495,19 @@ bool Provisioner::run() {
     if (access("/dev/kvm", R_OK | W_OK) != 0) return fail("/dev/kvm isn't usable: enable virtualization and join the kvm group.");
     if (!step_create()) return false;
     // An installed system (an interrupted run after the install) goes straight to account setup.
-    bool installed = disk_bytes() > 8ull * 1024 * 1024 * 1024;
-    if (!installed) {
-        if (!step_boot_recovery()) return false;
-        if (!step_install()) return false;
-        if (!step_wait_first_boot()) return false;
+    // Markers, so a rerun picks up where the last one stopped: install-started once
+    // startosinstall runs, install-done once the installed macOS has booted.
+    if (!fs::exists(root_ + "/install-done")) {
+        const bool fresh = !fs::exists(root_ + "/install-started");
+        if (fresh) {
+            if (!step_boot_recovery()) return false;
+            if (!step_install()) return false;
+        } else {
+            say("resuming: macOS's installer already ran; waiting for it to finish");
+            if (!vm_running()) reims("start " + vm_);
+        }
+        if (!step_wait_first_boot(!fresh)) return false;
+        write_file(root_ + "/install-done", "ok\n");
     }
     if (!step_first_boot_setup()) return false;
     return step_finish();

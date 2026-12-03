@@ -267,10 +267,44 @@ std::string Streamer::debug_json() const {
     return o.str();
 }
 
+// The host's keyboard layout (XKB name): $WSM_KEYBOARD, else /etc/vconsole.conf's XKBLAYOUT.
+static std::string host_layout() {
+    if (const char* e = std::getenv("WSM_KEYBOARD"); e && *e) return e;
+    std::string conf = read_file("/etc/vconsole.conf");
+    auto p = conf.find("XKBLAYOUT=");
+    if (p == std::string::npos) return "us";
+    std::string v = conf.substr(p + 10, conf.find('\n', p) - p - 10);
+    v.erase(std::remove(v.begin(), v.end(), '"'), v.end());
+    return v.substr(0, v.find(','));
+}
+
+// macOS's input source for an XKB layout name.
+static std::string mac_layout(const std::string& xkb) {
+    static const std::map<std::string, std::string> m = {
+        {"us", "US"}, {"de", "German"}, {"gb", "British"}, {"fr", "French"}, {"es", "Spanish"},
+        {"it", "Italian"}, {"dk", "Danish"}, {"se", "Swedish"}, {"no", "Norwegian"}, {"fi", "Finnish"},
+        {"ch", "SwissGerman"}, {"at", "Austrian"}, {"nl", "Dutch"}, {"pl", "Polish"}, {"pt", "Portuguese"},
+        {"br", "Brazilian"}, {"ru", "Russian"}, {"cz", "Czech"}, {"hu", "Hungarian"}, {"tr", "Turkish-QWERTY-PC"},
+        {"be", "Belgian"}, {"ca", "Canadian"}, {"jp", "US"}};
+    auto it = m.find(xkb);
+    return "com.apple.keylayout." + (it == m.end() ? std::string("US") : it->second);
+}
+
 void Streamer::after_connect() {
     // Runtime profile (idle services off, etc.); best effort, once per connection.
     std::thread([this] {
         quick("mkdir -p ~/Library/Caches/WSM/icons ~/Library/Caches/WSM/inbox", nullptr, 15000);
+        // Keys go in as physical positions, so macOS has to use the host's layout.
+        const std::string id = mac_layout(host_layout());
+        std::string out;
+        int rc = quick("osascript -l JavaScript -e \"ObjC.import('Carbon');"
+                       "ObjC.bindFunction('TISCreateInputSourceList',['id',['id','bool']]);"
+                       "ObjC.bindFunction('TISEnableInputSource',['int',['id']]);"
+                       "ObjC.bindFunction('TISSelectInputSource',['int',['id']]);"
+                       "var l=$.TISCreateInputSourceList($.NSDictionary.dictionaryWithObjectForKey($('" + id + "'),$('TISPropertyInputSourceID')),true);"
+                       "if(!l||l.isNil()||l.count==0)throw 'no layout';var s=l.objectAtIndex(0);"
+                       "$.TISEnableInputSource(s);$.TISSelectInputSource(s);'ok'\"", &out, 15000);
+        log_line("stream", "macOS keyboard layout " + id + (rc == 0 ? "" : " not set: " + out));
         auto a = scp_argv(ssh_port_);
         a.push_back(guest_scripts_dir() + "/agent/wsm-trim.sh");
         a.push_back("wsm@127.0.0.1:Library/Caches/WSM/wsm-trim.sh");

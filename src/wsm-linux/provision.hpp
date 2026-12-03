@@ -24,6 +24,7 @@ private:
     bool screen(std::vector<uint8_t>& rgb, int& w, int& h) const;
     double lit_fraction() const;
     bool terminal_visible() const;
+    bool ui_signature(uint64_t& sig) const;
     bool guest_shell(const std::string& cmd);
     enum class Verdict { None, Green, Red };
     Verdict wait_verdict(int timeout_s) const;
@@ -37,7 +38,7 @@ private:
     bool step_create();
     bool step_boot_recovery();
     bool step_install();
-    bool step_wait_first_boot();
+    bool step_wait_first_boot(bool resumed = false);
     bool step_first_boot_setup();
     bool step_finish();
 
