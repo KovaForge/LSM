@@ -41,6 +41,7 @@ private:
         uint32_t parent = 0;         // popups: the guest window they hang off
         bool popup = false;
         bool shown = false;
+        std::string hypr_addr;       // Hyprland's address for it (resizes go through hyprctl)
     };
     struct Op {
         enum Kind { Upsert, Destroy, Present, Clip } kind = Upsert;
@@ -57,6 +58,8 @@ private:
     void do_upsert(const GuestWindow& g, double scale);
     void do_destroy(uint32_t wid);
     void do_present(uint32_t wid, int w, int h, const std::vector<uint8_t>& px);
+    void resize(HostWin& hw, int w, int h);
+    std::string hypr_address(HostWin& hw);
     void handle(const SDL_Event& e);
     uint32_t wid_of(SDL_WindowID id) const;
     static SDL_HitTestResult hit_cb(SDL_Window* win, const SDL_Point* pt, void* data);

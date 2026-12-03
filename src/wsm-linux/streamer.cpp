@@ -32,6 +32,8 @@ const char* kWindowScript = R"JXA(
 ObjC.import('CoreGraphics'); ObjC.import('AppKit');
 var so = $.NSFileHandle.fileHandleWithStandardOutput;
 function out(s) { so.writeData($(s + "\n").dataUsingEncoding($.NSUTF8StringEncoding)); }
+// Right after boot, before the login session has a screen, there is no main screen yet.
+for (var tries = 0; tries < 120 && (!$.NSScreen.mainScreen || $.NSScreen.mainScreen.isNil()); tries++) { out("K"); delay(1); }
 // The runtime's desktop is one flat colour; the host turns it transparent in window corners.
 try {
   var dir = "/Users/wsm/Library/Application Support/WSM", png = dir + "/backdrop.png";
@@ -297,13 +299,15 @@ void Streamer::after_connect() {
         // Keys go in as physical positions, so macOS has to use the host's layout.
         const std::string id = mac_layout(host_layout());
         std::string out;
-        int rc = quick("osascript -l JavaScript -e \"ObjC.import('Carbon');"
-                       "ObjC.bindFunction('TISCreateInputSourceList',['id',['id','bool']]);"
-                       "ObjC.bindFunction('TISEnableInputSource',['int',['id']]);"
-                       "ObjC.bindFunction('TISSelectInputSource',['int',['id']]);"
-                       "var l=$.TISCreateInputSourceList($.NSDictionary.dictionaryWithObjectForKey($('" + id + "'),$('TISPropertyInputSourceID')),true);"
-                       "if(!l||l.isNil()||l.count==0)throw 'no layout';var s=l.objectAtIndex(0);"
-                       "$.TISEnableInputSource(s);$.TISSelectInputSource(s);'ok'\"", &out, 15000);
+        const std::string js =
+            "ObjC.import('Carbon');"
+            "ObjC.bindFunction('TISCreateInputSourceList',['id',['id','bool']]);"
+            "ObjC.bindFunction('TISEnableInputSource',['int',['id']]);"
+            "ObjC.bindFunction('TISSelectInputSource',['int',['id']]);"
+            "var l=$.TISCreateInputSourceList($.NSDictionary.dictionaryWithObjectForKey($('" + id + "'),$('TISPropertyInputSourceID')),true);"
+            "if(!l||l.isNil()||l.count==0)throw 'no layout';var s=l.objectAtIndex(0);"
+            "$.TISEnableInputSource(s);$.TISSelectInputSource(s);'ok'";
+        int rc = quick("osascript -l JavaScript -e " + sh_quote(js), &out, 15000);
         log_line("stream", "macOS keyboard layout " + id + (rc == 0 ? "" : " not set: " + out));
         auto a = scp_argv(ssh_port_);
         a.push_back(guest_scripts_dir() + "/agent/wsm-trim.sh");

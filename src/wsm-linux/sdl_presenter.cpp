@@ -1,7 +1,11 @@
 #include "sdl_presenter.hpp"
 #include "util.hpp"
 
+#include <unistd.h>
+
 #include <csignal>
+#include <cstdlib>
+#include <thread>
 
 namespace wsm::lnx {
 
@@ -163,9 +167,7 @@ void SdlPresenter::do_upsert(const GuestWindow& g, double scale) {
     if (it != wins_.end()) {
         HostWin& hw = it->second;
         hw.g = g;
-        int cw = 0, ch = 0;
-        SDL_GetWindowSize(hw.win, &cw, &ch);
-        if (cw != w || ch != h) SDL_SetWindowSize(hw.win, w, h);
+        resize(hw, w, h);
         if (hw.popup) {
             const GuestWindow& p = wins_[hw.parent].g;
             SDL_SetWindowPosition(hw.win, static_cast<int>((g.x - p.x) * scale), static_cast<int>((g.y - p.y) * scale));
@@ -183,7 +185,7 @@ void SdlPresenter::do_upsert(const GuestWindow& g, double scale) {
                                        static_cast<int>((g.y - p.y) * scale), w, h,
                                        SDL_WINDOW_POPUP_MENU | SDL_WINDOW_TRANSPARENT | SDL_WINDOW_HIDDEN);
     } else {
-        hw.win = SDL_CreateWindow(title.c_str(), w, h, SDL_WINDOW_BORDERLESS | SDL_WINDOW_TRANSPARENT | SDL_WINDOW_HIDDEN);
+        hw.win = SDL_CreateWindow(title.c_str(), w, h, SDL_WINDOW_BORDERLESS | SDL_WINDOW_TRANSPARENT | SDL_WINDOW_HIDDEN | SDL_WINDOW_RESIZABLE);
     }
     if (!hw.win) { log_line("sdl", std::string("window: ") + SDL_GetError()); return; }
     hw.ren = SDL_CreateRenderer(hw.win, nullptr);
@@ -222,21 +224,58 @@ void SdlPresenter::do_present(uint32_t wid, int w, int h, const std::vector<uint
         if (!hw.tex) return;
         SDL_SetTextureBlendMode(hw.tex, SDL_BLENDMODE_NONE);   // already premultiplied
         hw.tw = w; hw.th = h;
-        int cw = 0, ch = 0;
-        SDL_GetWindowSize(hw.win, &cw, &ch);
-        if (cw != w || ch != h) SDL_SetWindowSize(hw.win, w, h);
+        resize(hw, w, h);
     }
     SDL_UpdateTexture(hw.tex, nullptr, px.data(), w * 4);
     SDL_SetRenderDrawColor(hw.ren, 0, 0, 0, 0);
     SDL_RenderClear(hw.ren);
-    SDL_RenderTexture(hw.ren, hw.tex, nullptr, nullptr);
+    // 1:1, never stretched: input maps window pixels straight to the runtime's.
+    SDL_FRect dst{0, 0, static_cast<float>(w), static_cast<float>(h)};
+    SDL_RenderTexture(hw.ren, hw.tex, nullptr, &dst);
     SDL_RenderPresent(hw.ren);
     if (!hw.shown) {
         // Shown on its first frame, so nothing appears empty.
         SDL_ShowWindow(hw.win);
         hw.shown = true;
-        if (!hw.popup) SDL_RaiseWindow(hw.win);
+        if (!hw.popup) { SDL_RaiseWindow(hw.win); resize(hw, w, h); }
     }
+}
+
+// Hyprland ignores a client's own resize of a floating window; the compositor has to do it.
+// The window's address is found once, by giving it a unique title for a moment.
+std::string SdlPresenter::hypr_address(HostWin& hw) {
+    if (!hw.hypr_addr.empty() || !std::getenv("HYPRLAND_INSTANCE_SIGNATURE")) return hw.hypr_addr;
+    const std::string token = "wsm-window-" + std::to_string(hw.g.wid) + "-" + std::to_string(getpid());
+    SDL_SetWindowTitle(hw.win, token.c_str());
+    SDL_SyncWindow(hw.win);
+    for (int i = 0; i < 10 && hw.hypr_addr.empty(); ++i) {
+        std::string out;
+        if (run({"hyprctl", "clients", "-j"}, &out, 3000) == 0) {
+            auto t = out.find("\"title\": \"" + token + "\"");
+            auto a = t == std::string::npos ? t : out.rfind("\"address\": \"", t);
+            if (a != std::string::npos) {
+                a += 12;
+                hw.hypr_addr = out.substr(a, out.find('"', a) - a);
+            }
+        }
+        if (hw.hypr_addr.empty()) sleep_ms(30);
+    }
+    SDL_SetWindowTitle(hw.win, (hw.g.owner.empty() ? "macOS" : hw.g.owner).c_str());
+    return hw.hypr_addr;
+}
+
+void SdlPresenter::resize(HostWin& hw, int w, int h) {
+    int cw = 0, ch = 0;
+    SDL_GetWindowSize(hw.win, &cw, &ch);
+    if (cw == w && ch == h) return;
+    SDL_SetWindowSize(hw.win, w, h);   // compositors that honour it
+    if (hw.popup || !hw.shown) return;
+    std::string addr = hypr_address(hw);
+    if (addr.empty()) return;
+    std::thread([addr, w, h] {
+        run({"hyprctl", "dispatch", "hl.dsp.window.resize({ x = " + std::to_string(w) + ", y = " + std::to_string(h) +
+                                         ", window = \"address:" + addr + "\" })"}, nullptr, 5000);
+    }).detach();
 }
 
 uint32_t SdlPresenter::wid_of(SDL_WindowID id) const {
