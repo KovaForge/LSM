@@ -9,7 +9,17 @@
 
 LSM runs macOS Tahoe in a VM and gives each Mac app its own window on your Linux desktop. It's an early preview that I've tested on Omarchy with Hyprland. Mac apps need an Intel build.
 
-![Safari running in an LSM window on Omarchy](assets/screenshots/linux/safari.png)
+[Install LSM](#install)
+
+## Screenshots
+
+![Safari and System Settings in separate windows over a Linux terminal](assets/screenshots/linux/safari-system-settings.png)
+
+*Safari and System Settings on Omarchy.*
+
+![Xcode on Omarchy with a Swift source file open](assets/screenshots/linux/xcode.png)
+
+*Xcode with a Swift project open.*
 
 ## Install
 
