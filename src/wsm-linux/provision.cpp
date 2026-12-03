@@ -451,7 +451,15 @@ bool Provisioner::click_blue_button() {
 
 bool Provisioner::step_first_boot_setup() {
     say("Setting up macOS for WSM: account, sign-in and remote access");
-    if (fs::exists(guest_key()) && ssh_ok(30000)) { say("already reachable over SSH"); return true; }
+    if (fs::exists(guest_key())) {
+        // An earlier run may have set up the account already; then only the network was missing.
+        if (read_file(vm_dir_ + "/vm.toml").find("enabled = false") != std::string::npos) {
+            reims("set " + vm_ + " --network true");
+            if (vm_running()) restart_vm();
+        }
+        for (int t = 0; t < 180 && vm_running(); t += 20)
+            if (ssh_ok(20000)) { say("already reachable over SSH"); return true; } else sleep_ms(20000);
+    }
     std::string dir, err;
     if (!make_payload(dir, err)) return fail(err);
     // The payload as a read-only FAT stick, only for this boot.
@@ -484,6 +492,8 @@ bool Provisioner::step_first_boot_setup() {
     if (!ok) return fail(err);
 
     say("Starting macOS for its first sign-in");
+    // The install ran without a network card (so it fetched no updates); SSH needs one now.
+    reims("set " + vm_ + " --network true");
     if (!restart_vm()) return fail("macOS didn't start after setup.");
     for (int t = 0; t < 20 * 60; t += 20) {
         if (ssh_ok(20000)) { say("runtime reachable after " + std::to_string(t) + " s"); return true; }
