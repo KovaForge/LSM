@@ -311,8 +311,11 @@ bool Provisioner::step_wait_first_boot(bool resumed) {
         // done needs a restart seen, Recovery's Terminal gone, and a lit, quiet screen.
         double lit = lit_fraction();
         if (lit >= 0 && lit < 0.01 && !restarted) { restarted = true; say("the installer restarted the runtime"); }
+        // A real screen (many colours: Setup Assistant, a login window), not the installer's flat
+        // grey or black phases, and not Recovery's Terminal.
+        uint64_t sig = 0;
         if (restarted && now - start >= min_growth && now_ms() - quiet_since > 240000 && lit > 0.05 &&
-            !terminal_visible())
+            ui_signature(sig) && sig != 0 && !terminal_visible())
             return true;
     }
     return fail("Installing macOS took longer than 4 hours and was stopped.");
