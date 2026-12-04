@@ -15,8 +15,10 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <mutex>
 #include <regex>
+#include <sstream>
 #include <thread>
 
 extern char** environ;
@@ -82,6 +84,52 @@ std::string env(const char* name) {
     for (const char* pre : {"LSM_", "WSM_"})
         if (const char* v = std::getenv((std::string(pre) + name).c_str()); v && *v) return v;
     return {};
+}
+
+std::string config_path() {
+    return env_or("XDG_CONFIG_HOME", home() + "/.config") + "/lsm/config";
+}
+
+// "key = value" lines; # starts a comment.
+static std::map<std::string, std::string> read_config() {
+    std::map<std::string, std::string> kv;
+    std::stringstream ss(read_file(config_path()));
+    std::string line;
+    auto trim = [](std::string s) {
+        s.erase(0, s.find_first_not_of(" \t"));
+        s.erase(s.find_last_not_of(" \t\r") + 1);
+        return s;
+    };
+    while (std::getline(ss, line)) {
+        if (auto c = line.find('#'); c != std::string::npos) line.erase(c);
+        auto eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        if (std::string k = trim(line.substr(0, eq)); !k.empty()) kv[k] = trim(line.substr(eq + 1));
+    }
+    return kv;
+}
+
+std::string setting(const std::string& key) {
+    std::string var;
+    for (char c : key) var += c == '-' ? '_' : static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    if (std::string v = env(var.c_str()); !v.empty()) return v;
+    auto kv = read_config();
+    auto it = kv.find(key);
+    return it == kv.end() ? std::string() : it->second;
+}
+
+bool set_setting(const std::string& key, const std::string& value) {
+    auto kv = read_config();
+    if (value.empty()) kv.erase(key);
+    else kv[key] = value;
+    std::string out;
+    for (auto& [k, v] : kv) out += k + " = " + v + "\n";
+    fs::create_directories(fs::path(config_path()).parent_path());
+    return write_file(config_path(), out);
+}
+
+bool tiling_enabled() {
+    return setting("window-mode") == "tiled";
 }
 
 std::string lsm_root() {

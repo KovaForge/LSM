@@ -18,6 +18,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cctype>
 #include <cstdio>
 #include <cstring>
@@ -183,6 +184,10 @@ int cmd_run(const std::vector<std::string>& apps) {
     if (!ensure_running()) return 1;
     SdlPresenter view;
     view.set_area(host_area());
+    if (tiling_enabled()) {
+        view.set_tiling(true);
+        log_line("lsm", "window-mode = tiled (experimental): Hyprland tiles the windows; `lsm config window-mode floating` turns it off");
+    }
     std::string err;
     if (!view.init(err)) { std::cerr << "SDL: " << err << "\n"; return 1; }
     Streamer st(view, kVm, kSshPort);
@@ -366,6 +371,43 @@ int cmd_desktop(const std::string& bundle, std::string name) {
     return 0;
 }
 
+// Settings that live in ~/.config/lsm/config. Each can be overridden by its LSM_* variable.
+int cmd_config(const std::vector<std::string>& rest) {
+    struct Key { const char* name; std::vector<std::string> values; const char* about; };
+    static const std::vector<Key> keys = {
+        {"window-mode", {"floating", "tiled"},
+         "floating (default): windows keep macOS's sizes. tiled (experimental, Hyprland): windows tile\n"
+         "    like any other app and macOS follows their size; small and fixed-size windows float.\n"
+         "    Takes effect at the next `lsm run`."},
+    };
+    auto find = [&](const std::string& k) -> const Key* {
+        for (auto& key : keys) if (k == key.name) return &key;
+        return nullptr;
+    };
+    if (rest.empty()) {
+        for (auto& k : keys) {
+            std::string v = setting(k.name);
+            std::cout << k.name << " = " << (v.empty() ? k.values.front() + " (default)" : v) << "\n    " << k.about << "\n";
+        }
+        std::cout << "(" << config_path() << ")\n";
+        return 0;
+    }
+    const Key* k = find(rest[0]);
+    if (!k) { std::cerr << "Unknown setting: " << rest[0] << "\n"; return 2; }
+    if (rest.size() == 1) { std::string v = setting(k->name); std::cout << (v.empty() ? k->values.front() : v) << "\n"; return 0; }
+    if (std::find(k->values.begin(), k->values.end(), rest[1]) == k->values.end()) {
+        std::cerr << k->name << " is one of:";
+        for (auto& v : k->values) std::cerr << " " << v;
+        std::cerr << "\n";
+        return 2;
+    }
+    if (!set_setting(k->name, rest[1] == k->values.front() ? "" : rest[1])) { std::cerr << "Can't write " << config_path() << "\n"; return 1; }
+    std::cout << k->name << " = " << rest[1] << "\n";
+    std::string reply;
+    if (request("status", reply)) std::cout << "Restart the running `lsm run` session to apply it.\n";
+    return 0;
+}
+
 void usage() {
     std::cout <<
         "lsm " LSM_VERSION " — Linux Subsystem for macOS: macOS apps as Linux desktop windows (alpha preview)\n\n"
@@ -378,6 +420,7 @@ void usage() {
         "  lsm desktop <bundle> [name]    add a launcher entry for a Mac app\n"
         "  lsm shell [command]            shell (or one command) inside the runtime\n"
         "  lsm stop                       shut the runtime down\n"
+        "  lsm config [key [value]]       show or change a setting (window-mode: floating|tiled)\n"
         "  lsm --version                  print the version\n\n"
         "By using `lsm setup --accept-license` you accept Apple's macOS Software License Agreement\n"
         "(https://www.apple.com/legal/sla/). Run macOS only on hardware its license allows.\n";
@@ -421,6 +464,7 @@ int main(int argc, char** argv) {
         perror("ssh");
         return 1;
     }
+    if (cmd == "config") return cmd_config(rest);
     if (cmd == "stop") {
         std::string r;
         QmpClient(vm_dir(kVm) + "/qmp.sock").execute("{\"execute\":\"cont\"}", r);   // a paused guest can't hear the power button
