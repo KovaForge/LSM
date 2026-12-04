@@ -1,26 +1,30 @@
-# Linux preview CI
+# Linux packaging
 
-[Depot CI](https://depot.dev/docs/ci/quickstart) builds the LSM client and makes
-a downloadable preview for x86-64 Linux. To enable it, the repository owner
-connects `janoschbl/LSM` to the **Depot Code Access** app. Depot CI supports
-personal GitHub repos. Its separately managed GitHub Actions runners require a
-GitHub organization.
+`build.sh` builds the LSM client once, in a Debian 12 container, with SDL3 linked in statically.
+`package.sh` turns that build into four files with the same binary:
 
-Once the workflow is on the default branch, Depot starts it on relevant
-pushes and pull requests. You can also run **LSM Linux preview** from the Depot
-dashboard or test a working tree before merging:
+| File | Built with |
+| --- | --- |
+| `LSM-linux-x86_64.tar.gz` | `tar`, relocatable, with `runtime-deps.sh` |
+| `lsm_<version>_amd64.deb` | [nfpm](https://nfpm.goreleaser.com/) from `nfpm.yaml` |
+| `lsm-<version>.x86_64.rpm` | nfpm from `nfpm.yaml` |
+| `LSM-<version>-x86_64.AppImage` | `mksquashfs` and the static [type2 runtime](https://github.com/AppImage/type2-runtime) |
+
+All downloads (SDL3, nfpm, the AppImage runtime) are pinned to a version and checked against a
+SHA-256. `smoke.sh` checks one set of files in a distro container.
+
+Every release is an **alpha**. The smoke tests do not boot macOS. See `docs/releases.md` for the
+branch and release flow, and for what the checks cover.
+
+Build locally in a Debian 12 container (needs root inside it):
 
 ```sh
-depot ci run --workflow .depot/workflows/linux-preview.yml --repo janoschbl/LSM
+GITHUB_SHA=$(git rev-parse HEAD) LSM_VERSION=0.1.0-alpha.0 bash packaging/linux/build.sh /tmp/lsm-dist
+bash packaging/linux/smoke.sh /tmp/lsm-dist
 ```
 
-The build job compiles one binary in Debian 12 and statically links SDL3. The
-matrix downloads one candidate by artifact ID, checks its SHA-256, installs
-the documented client dependencies, and runs the CLI from a path with spaces.
-The checks do not start a VM, need KVM, or exercise a graphics driver. Reims
-and macOS media are supplied separately on the user's machine.
+Or run the Depot workflow from a working tree:
 
-Only share a candidate for which all four smoke jobs passed. Before calling a
-distro supported, run `lsm doctor`, complete setup, open and type in a Mac app
-window, and restart the VM on a physical desktop with a compatible kernel and
-GPU. The workflow does not publish GitHub Releases.
+```sh
+depot ci run --workflow .depot/workflows/linux-preview.yml
+```
