@@ -1,18 +1,28 @@
 find_package(SDL3 REQUIRED CONFIG)
 find_package(Threads REQUIRED)
 
+set(LSM_BUILD_VERSION "${PROJECT_VERSION}-dev" CACHE STRING "Version string that lsm --version prints")
+
+# What `lsm` and the launcher share: the app library, desktop integration, and small helpers.
+add_library(lsmcore STATIC
+    desktop.cpp
+    library.cpp
+    qmp.cpp
+    util.cpp
+)
+target_include_directories(lsmcore PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_definitions(lsmcore PUBLIC LSM_SOURCE_DIR="${PROJECT_SOURCE_DIR}" LSM_VERSION="${LSM_BUILD_VERSION}")
+target_compile_options(lsmcore PRIVATE -Wall -Wextra)
+target_link_libraries(lsmcore PUBLIC Threads::Threads)
+
 add_executable(lsm
     main.cpp
     provision.cpp
-    qmp.cpp
     sdl_presenter.cpp
     streamer.cpp
-    util.cpp
 )
-set(LSM_BUILD_VERSION "${PROJECT_VERSION}-dev" CACHE STRING "Version string that lsm --version prints")
-target_compile_definitions(lsm PRIVATE LSM_SOURCE_DIR="${PROJECT_SOURCE_DIR}" LSM_VERSION="${LSM_BUILD_VERSION}")
 target_compile_options(lsm PRIVATE -Wall -Wextra)
-target_link_libraries(lsm PRIVATE SDL3::SDL3 Threads::Threads)
+target_link_libraries(lsm PRIVATE lsmcore SDL3::SDL3)
 
 include(GNUInstallDirs)
 install(TARGETS lsm RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})

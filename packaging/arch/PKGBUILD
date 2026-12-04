@@ -1,0 +1,50 @@
+# Arch Linux and Arch-based distros (Omarchy, CachyOS, EndeavourOS, Manjaro).
+# Builds LSM from Git against Arch's own SDL3 and GTK 4.
+#
+#   cd packaging/arch && makepkg -si
+#
+# LSM_GIT and LSM_BRANCH build another clone or branch, e.g. this checkout:
+#   LSM_GIT="file://$(git rev-parse --show-toplevel)" LSM_BRANCH=dev makepkg -si
+# Reims (reims-ctl) is installed separately: https://github.com/steelbrain/reims-vgpu#install-reims-ctl
+
+pkgname=lsm-git
+_name=lsm
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Linux Subsystem for macOS: Mac apps as Linux windows (alpha)'
+arch=('x86_64')
+url='https://github.com/janoschbl/LSM'
+# The repository has no license file yet.
+license=('LicenseRef-unknown')
+depends=('gcc-libs' 'glibc' 'gtk4' 'openssh' 'sdl3' 'hicolor-icon-theme')
+makedepends=('cmake' 'git' 'ninja' 'pkgconf')
+optdepends=('vulkan-icd-loader: Reims renders macOS through Vulkan')
+provides=("$_name")
+conflicts=("$_name")
+source=("$_name::git+${LSM_GIT:-https://github.com/janoschbl/LSM.git}#branch=${LSM_BRANCH:-main}")
+sha256sums=('SKIP')
+
+pkgver() {
+    cd "$_name"
+    local base
+    base=$(sed -nE 's/^project\(LSM VERSION ([0-9.]+) .*/\1/p' CMakeLists.txt)
+    printf '%s.r%s.g%s' "$base" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+build() {
+    cmake -S "$_name" -B build -G Ninja \
+        -DCMAKE_BUILD_TYPE=None \
+        -DCMAKE_INSTALL_PREFIX=/usr \
+        -DLSM_LAUNCHER=ON \
+        -DLSM_BUILD_VERSION="$pkgver"
+    cmake --build build
+}
+
+check() {
+    [[ $(build/bin/lsm --version) == "lsm $pkgver" ]]
+    [[ $(build/bin/lsm-launcher --version) == "lsm-launcher $pkgver" ]]
+}
+
+package() {
+    DESTDIR="$pkgdir" cmake --install build
+}

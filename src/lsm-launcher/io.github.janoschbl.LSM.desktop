@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=LSM
+GenericName=Mac apps
+Comment=Open and manage your Mac apps
+Exec=lsm-launcher %F
+Icon=lsm-mac
+Terminal=false
+Categories=System;Utility;
+Keywords=macOS;Mac;Xcode;Safari;Apple;
+MimeType=application/x-apple-diskimage;application/x-xar;
+StartupNotify=true
+StartupWMClass=io.github.janoschbl.LSM

@@ -52,20 +52,6 @@ std::vector<std::string> split_args(const std::string& s) {
 
 } // namespace
 
-std::string guest_scripts_dir() {
-    if (std::string e = env("GUEST_DIR"); !e.empty()) return e;
-    // Next to the binary (installed: <prefix>/share/lsm/lsm-guest), else the source tree.
-    char exe[4096];
-    ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
-    if (n > 0) {
-        exe[n] = 0;
-        fs::path p = fs::path(exe).parent_path();
-        for (auto c : {p / "../share/lsm/lsm-guest", p / "lsm-guest"})
-            if (fs::exists(c / "provision")) return fs::weakly_canonical(c).string();
-    }
-    return LSM_SOURCE_DIR "/src/lsm-guest";
-}
-
 Provisioner::Provisioner(std::string vm, int ssh_port)
     : vm_(std::move(vm)), vm_dir_(vm_dir(vm_)), root_(lsm_root()), ssh_port_(ssh_port) {}
 

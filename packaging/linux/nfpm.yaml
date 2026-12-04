@@ -29,6 +29,16 @@ contents:
   - src: ./bin/lsm
     dst: /usr/bin/lsm
     file_info: {mode: 0755}
+  # The LSM app: lists, opens and installs Mac apps (GTK 4).
+  - src: ./bin/lsm-launcher
+    dst: /usr/bin/lsm-launcher
+    file_info: {mode: 0755}
+  - src: ./share/applications/io.github.janoschbl.LSM.desktop
+    dst: /usr/share/applications/io.github.janoschbl.LSM.desktop
+    file_info: {mode: 0644}
+  - src: ./share/metainfo/io.github.janoschbl.LSM.metainfo.xml
+    dst: /usr/share/metainfo/io.github.janoschbl.LSM.metainfo.xml
+    file_info: {mode: 0644}
   - src: ./share/lsm/lsm-guest
     dst: /usr/share/lsm/lsm-guest
     type: tree
@@ -44,6 +54,7 @@ contents:
 
 # lsm links only glibc and libstdc++. SDL loads the display libraries at run time,
 # so they are recommendations: a headless install still runs `lsm doctor`.
+# lsm-launcher links GTK 4 (built against Debian 12's, using only the 4.6 API).
 overrides:
   deb:
     depends:
@@ -51,6 +62,7 @@ overrides:
       - libstdc++6 (>= 12)
       - libgcc-s1
       - openssh-client
+      - libgtk-4-1 (>= 4.6)
     recommends:
       - libwayland-client0
       - libwayland-cursor0
@@ -73,6 +85,7 @@ overrides:
       - glibc >= 2.34
       - libstdc++
       - openssh-clients
+      - gtk4 >= 4.6
     recommends:
       - libwayland-client
       - libwayland-cursor
