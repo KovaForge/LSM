@@ -7,7 +7,7 @@
 :width: 100%
 ```
 
-It is a Linux port of [WSM](https://github.com/mxhm11cr/WSM), built on [reims-vgpu](https://github.com/steelbrain/reims-vgpu) for GPU acceleration. It is an early preview. I test it on Omarchy 4 with Hyprland, and that is the only setup that works so far. Ubuntu, Debian and Fedora are next. The universal Xcode 26.6 runs too, see [Status](status.md).
+It is a Linux port of [WSM](https://github.com/mxhm11cr/WSM), built on [reims-vgpu](https://github.com/steelbrain/reims-vgpu) for GPU acceleration. It is **alpha** software. I test it on Omarchy 4 with Hyprland, and that is the only setup that works so far. Alpha `.deb`, `.rpm` and AppImage builds exist for Ubuntu, Debian, Fedora and other distros, but they are not verified on real hardware yet. The universal Xcode 26.6 runs too, see [Status](status.md).
 
 ::::{grid} 1 1 2 2
 :gutter: 3
@@ -15,7 +15,7 @@ It is a Linux port of [WSM](https://github.com/mxhm11cr/WSM), built on [reims-vg
 :::{grid-item-card} Install
 :link: install
 :link-type: doc
-Build LSM and its dependencies on Omarchy.
+Install an alpha package, or build LSM from source.
 :::
 
 :::{grid-item-card} Set up macOS
@@ -61,4 +61,5 @@ configuration
 how-it-works
 status
 roadmap
+releases
 ```

@@ -1,0 +1,99 @@
+# nfpm config for the .deb and .rpm. package.sh runs nfpm from the staged install
+# tree (sources are relative to it) and sets the LSM_PKG_* variables.
+name: lsm
+arch: amd64
+platform: linux
+version: ${LSM_PKG_VERSION}
+prerelease: ${LSM_PKG_PRERELEASE}
+version_schema: semver
+section: utils
+priority: optional
+maintainer: janoschbl <janoschbl@users.noreply.github.com>
+vendor: LSM
+homepage: https://github.com/janoschbl/LSM
+description: |-
+  Linux Subsystem for macOS (alpha preview)
+  LSM boots macOS in a VM and shows each Mac app as its own Linux window.
+  This is an alpha build. It is only verified on Omarchy and is not tested
+  on this distribution with real hardware. Reims (reims-ctl) is installed
+  separately.
+
+contents:
+  # Own the directories too, so removing the rpm leaves nothing behind.
+  - dst: /usr/share/lsm
+    type: dir
+    file_info: {mode: 0755}
+  - dst: /usr/share/doc/lsm
+    type: dir
+    file_info: {mode: 0755}
+  - src: ./bin/lsm
+    dst: /usr/bin/lsm
+    file_info: {mode: 0755}
+  - src: ./share/lsm/lsm-guest
+    dst: /usr/share/lsm/lsm-guest
+    type: tree
+  - src: ./share/icons/hicolor/scalable/apps/lsm-mac.svg
+    dst: /usr/share/icons/hicolor/scalable/apps/lsm-mac.svg
+    file_info: {mode: 0644}
+  - src: ./share/licenses/lsm/SDL-LICENSE.txt
+    dst: /usr/share/doc/lsm/SDL-LICENSE.txt
+    file_info: {mode: 0644}
+  - src: ./BUILDINFO
+    dst: /usr/share/doc/lsm/BUILDINFO
+    file_info: {mode: 0644}
+
+# lsm links only glibc and libstdc++. SDL loads the display libraries at run time,
+# so they are recommendations: a headless install still runs `lsm doctor`.
+overrides:
+  deb:
+    depends:
+      - libc6 (>= 2.34)
+      - libstdc++6 (>= 12)
+      - libgcc-s1
+      - openssh-client
+    recommends:
+      - libwayland-client0
+      - libwayland-cursor0
+      - libwayland-egl1
+      - libxkbcommon0
+      - libdecor-0-0
+      - libx11-6
+      - libx11-xcb1
+      - libxcursor1
+      - libxext6
+      - libxi6
+      - libxfixes3
+      - libxrandr2
+      - libxss1
+      - libxtst6
+      - libegl1
+      - libgl1
+  rpm:
+    depends:
+      - glibc >= 2.34
+      - libstdc++
+      - openssh-clients
+    recommends:
+      - libwayland-client
+      - libwayland-cursor
+      - libwayland-egl
+      - libxkbcommon
+      - libdecor
+      - libX11
+      - libX11-xcb
+      - libXcursor
+      - libXext
+      - libXi
+      - libXfixes
+      - libXrandr
+      - libXScrnSaver
+      - libXtst
+      - libglvnd-egl
+      - libglvnd-glx
+
+deb:
+  compression: xz
+rpm:
+  group: Applications/System
+  compression: zstd
+  summary: Linux Subsystem for macOS (alpha preview)

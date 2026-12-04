@@ -1,0 +1,197 @@
+name: Release
+
+# Pull requests to dev and main: build and smoke test every package.
+# Pushes to main: the same, then tag vX.Y.Z-alpha.N, publish a GitHub prerelease
+# with the packages, and dispatch the Depot workflow on that tag.
+on:
+  pull_request:
+    branches: [dev, main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  # Never cancel a release halfway; pull request runs can be replaced.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  version:
+    name: Pick the version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.pick.outputs.version }}
+      release: ${{ steps.pick.outputs.release }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - id: pick
+        env:
+          RELEASE: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          base=$(sed -nE 's/^project\(LSM VERSION ([0-9]+\.[0-9]+\.[0-9]+) .*/\1/p' CMakeLists.txt)
+          [[ $base ]] || { echo '::error::No project version in CMakeLists.txt'; exit 1; }
+          if [[ $RELEASE == true ]]; then
+            # Next alpha number for this base version. Releases run one at a time per ref.
+            last=$(git ls-remote --tags --refs "$REPO_URL" "refs/tags/v$base-alpha.*" |
+              sed -nE 's|.*refs/tags/v[0-9.]+-alpha\.([0-9]+)$|\1|p' | sort -n | tail -n 1)
+            version="$base-alpha.$(( ${last:-0} + 1 ))"
+          else
+            version="$base-dev.${GITHUB_SHA::7}"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "release=$RELEASE" >> "$GITHUB_OUTPUT"
+          echo "Version: $version (release: $RELEASE)" >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: Build x86-64 packages
+    needs: version
+    runs-on: ubuntu-24.04
+    container: docker.io/library/debian:12-slim@sha256:311f7a192fd9a92b165a86b32fa3aae9005b11849bfb1db2d4fd784559ee464f
+    timeout-minutes: 40
+    steps:
+      - name: Install Git for checkout
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git ca-certificates
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - run: bash packaging/linux/build.sh "$RUNNER_TEMP/dist"
+        env:
+          LSM_VERSION: ${{ needs.version.outputs.version }}
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: lsm-linux-x86_64-${{ needs.version.outputs.version }}
+          path: ${{ runner.temp }}/dist/*
+          if-no-files-found: error
+          compression-level: 0
+
+  smoke:
+    name: Smoke (${{ matrix.name }})
+    needs: [version, build]
+    runs-on: ubuntu-24.04
+    container: ${{ matrix.image }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Ubuntu 22.04
+            image: docker.io/library/ubuntu:22.04@sha256:b682e31336cc8e0a73ed91ab32b7a95e32591c5ff09994490a20accf9b3600f9
+          - name: Ubuntu 24.04
+            image: docker.io/library/ubuntu:24.04@sha256:b7521181b30c566b297c6b60a0a59124213353c05552c67c76285ffef2866486
+          - name: Ubuntu 26.04
+            image: docker.io/library/ubuntu:26.04@sha256:59ece4bf6b7ecc5850550e13c2703fd252715fa4b0108bddb402651f68274c4c
+          - name: Debian 12
+            image: docker.io/library/debian:12-slim@sha256:311f7a192fd9a92b165a86b32fa3aae9005b11849bfb1db2d4fd784559ee464f
+          - name: Debian 13
+            image: docker.io/library/debian:13-slim@sha256:ab3b3c8c5159eebfca4376430132d53c4d425f869c765ecbe47177a030da575d
+          - name: Fedora 43
+            image: docker.io/library/fedora:43@sha256:3a515a26e06ffe17847b46f2f71a45140180ba2e39206d9c83fde648f0767cad
+          - name: Fedora 45
+            image: docker.io/library/fedora:45@sha256:53d138f25f6738257c78553d51369b662efc0e0eb1cd1556a2fe0ad5a115be88
+    steps:
+      - name: Install Git for checkout
+        run: |
+          if command -v dnf >/dev/null; then
+            dnf install -y git-core tar gzip
+          else
+            apt-get update
+            apt-get install -y --no-install-recommends git ca-certificates
+          fi
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: lsm-linux-x86_64-${{ needs.version.outputs.version }}
+          path: ${{ runner.temp }}/dist
+      - run: bash packaging/linux/smoke.sh "$RUNNER_TEMP/dist"
+
+  release:
+    name: Publish the alpha prerelease
+    needs: [version, smoke]
+    if: needs.version.outputs.release == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    outputs:
+      tag: ${{ steps.publish.outputs.tag }}
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: lsm-linux-x86_64-${{ needs.version.outputs.version }}
+          path: dist
+      - name: Check the checksums
+        run: cd dist && sha256sum --strict -c SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: dist/SHA256SUMS
+      - id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          tag="v$VERSION"
+          notes=$(mktemp)
+          cat > "$notes" <<EOF
+          > [!WARNING]
+          > **Alpha build, not verified.** Only Omarchy (Arch) with Hyprland has been used with real hardware.
+          > The Ubuntu, Debian and Fedora packages pass automated install, \`lsm doctor\` and uninstall checks
+          > in containers. Nobody has booted macOS with them on those distros yet. Expect bugs.
+
+          | File | For |
+          | --- | --- |
+          | \`lsm_${VERSION}_amd64.deb\` | Ubuntu 22.04+, Debian 12+: \`sudo apt install ./lsm_${VERSION}_amd64.deb\` |
+          | \`lsm-${VERSION}.x86_64.rpm\` | Fedora 43+: \`sudo dnf install ./lsm-${VERSION}.x86_64.rpm\` |
+          | \`LSM-${VERSION}-x86_64.AppImage\` | Any x86-64 distro with glibc 2.34+, including Arch |
+          | \`LSM-linux-x86_64.tar.gz\` | Relocatable archive, run \`runtime-deps.sh\` inside |
+
+          Install [Reims](https://github.com/steelbrain/reims-vgpu#install-reims-ctl) separately, then run \`lsm doctor\`.
+          Check downloads with \`sha256sum -c SHA256SUMS\` and \`gh attestation verify <file> -R ${GH_REPO}\`.
+          EOF
+          gh release create "$tag" dist/* --target "$GITHUB_SHA" --prerelease \
+            --title "LSM $VERSION (alpha)" --notes-file "$notes" --generate-notes
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Published [$tag]($GITHUB_SERVER_URL/$GH_REPO/releases/tag/$tag)" >> "$GITHUB_STEP_SUMMARY"
+
+  depot:
+    name: Dispatch Depot CI on the release tag
+    needs: [version, release]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - env:
+          DEPOT_TOKEN: ${{ secrets.DEPOT_TOKEN }}
+          TAG: ${{ needs.release.outputs.tag }}
+          VERSION: ${{ needs.version.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          if [[ -z $DEPOT_TOKEN ]]; then
+            echo '::warning::DEPOT_TOKEN is not set, so Depot CI was not started for this release.'
+            exit 0
+          fi
+          depot_version=2.103.37
+          curl --fail --location --retry 3 --silent --show-error --proto '=https' \
+            "https://github.com/depot/cli/releases/download/v$depot_version/depot_${depot_version}_linux_amd64.tar.gz" \
+            --output "$RUNNER_TEMP/depot.tar.gz"
+          echo "60ad4cc174b15459dec7a54d21fb57e1b5111d9cb9d373db6a19bf6395369ba1  $RUNNER_TEMP/depot.tar.gz" | sha256sum --strict -c -
+          tar -xzf "$RUNNER_TEMP/depot.tar.gz" -C "$RUNNER_TEMP" bin/depot
+          "$RUNNER_TEMP/bin/depot" ci dispatch --repo "$REPO" --workflow linux-preview.yml \
+            --ref "$TAG" --input "version=$VERSION"
+          echo "Dispatched Depot CI for $TAG" >> "$GITHUB_STEP_SUMMARY"

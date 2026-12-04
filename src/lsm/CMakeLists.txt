@@ -9,7 +9,8 @@ add_executable(lsm
     streamer.cpp
     util.cpp
 )
-target_compile_definitions(lsm PRIVATE LSM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+set(LSM_BUILD_VERSION "${PROJECT_VERSION}-dev" CACHE STRING "Version string that lsm --version prints")
+target_compile_definitions(lsm PRIVATE LSM_SOURCE_DIR="${PROJECT_SOURCE_DIR}" LSM_VERSION="${LSM_BUILD_VERSION}")
 target_compile_options(lsm PRIVATE -Wall -Wextra)
 target_link_libraries(lsm PRIVATE SDL3::SDL3 Threads::Threads)
 

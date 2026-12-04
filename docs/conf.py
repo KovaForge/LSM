@@ -18,6 +18,10 @@ html_title = "LSM"
 html_logo = "../assets/branding/lsm-logo.png"
 html_favicon = "../assets/branding/lsm-logo.png"
 html_theme_options = {
+    "announcement": (
+        "<strong>Alpha.</strong> LSM is only tested on Omarchy. The Ubuntu, Debian and Fedora "
+        "packages are automated builds that are not verified on real hardware."
+    ),
     "source_repository": "https://github.com/janoschbl/LSM/",
     "source_branch": "main",
     "source_directory": "docs/",
