@@ -136,7 +136,8 @@ fi
 check_lsm /usr/bin/lsm /usr/share/lsm/lsm-guest
 check_launcher /usr/bin/lsm-launcher
 check_integration /usr/bin/lsm
-[[ -f /usr/share/applications/io.github.janoschbl.LSM.desktop && -f /usr/share/metainfo/io.github.janoschbl.LSM.metainfo.xml ]]
+grep -Fxq 'Exec=/usr/bin/lsm-launcher %F' /usr/share/applications/io.github.janoschbl.LSM.desktop
+[[ -f /usr/share/metainfo/io.github.janoschbl.LSM.metainfo.xml ]]
 if [[ $pm == dnf ]]; then dnf remove -y lsm; else apt-get purge -y lsm; fi
 [[ ! -e /usr/bin/lsm && ! -e /usr/bin/lsm-launcher && ! -e /usr/share/lsm ]]
 echo "smoke passed for $version"

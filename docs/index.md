@@ -44,6 +44,7 @@ What works today, and what I want to build next.
 install
 setup
 usage
+launcher
 ```
 
 ```{toctree}

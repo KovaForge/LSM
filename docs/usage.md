@@ -1,5 +1,7 @@
 # Use LSM
 
+The easiest way is the LSM app: open **LSM** from your app menu, or run `lsm-launcher`. It lists your Mac apps, opens them, installs new ones and adds them to your desktop. See [The LSM app](launcher.md). Everything below works from a terminal too.
+
 ## Start the window session
 
 ```sh
@@ -20,7 +22,10 @@ Run these from a second terminal.
 | `lsm run [app ...]` | Starts the runtime and shows its app windows. |
 | `lsm open <app>` | Opens a Mac app by bundle ID (`com.apple.Safari`), name, or path. |
 | `lsm install <file>` | Installs a `.dmg`, `.pkg`, `.zip` or `.app` into the runtime. |
-| `lsm desktop <bundle> [name]` | Adds a launcher entry for a Mac app. |
+| `lsm apps [--refresh]` | Lists the Mac apps. `--refresh` asks the running macOS and copies their icons. |
+| `lsm app <bundle> [what value]` | Shows or changes how an app sits on your desktop: `menu`, `pin`, `desktop` and `login` take `on` or `off`, and `shortcut` takes keys like `"SUPER + ALT + X"` or `off`. See [The LSM app](launcher.md#from-the-command-line). |
+| `lsm integration` | Shows what this distro and desktop support. |
+| `lsm desktop <bundle> [name]` | Adds an app menu entry for a Mac app. `--remove` takes it away. |
 | `lsm shell [command]` | Opens a shell, or runs one command, inside the runtime. |
 | `lsm status` | Prints the window session as JSON. |
 | `lsm stop` | Shuts the runtime down. |
@@ -30,10 +35,10 @@ Run these from a second terminal.
 ```sh
 lsm install ~/Downloads/App.dmg
 lsm open App
-lsm desktop com.example.App "My App"
+lsm app com.example.App menu on
 ```
 
-`lsm install` prints one `APP <bundle id>  <name>  <version>  <path>  <icon>` line per installed app on stdout, copies the app's icon to `~/.local/share/lsm/icons/`, and shows the matching `lsm desktop` command. Run that command to get a launcher with the real icon.
+`lsm install` prints one `APP <bundle id>  <name>  <version>  <path>  <icon>` line per installed app on stdout, copies the app's icon to `~/.local/share/lsm/icons/`, updates the app list, and shows the matching `lsm app` command. Run that command to get an app menu entry with the real icon. The LSM app does this for you.
 
 The app has to support x86-64. If a launch fails, try the bundle ID instead of the name.
 

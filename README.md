@@ -39,6 +39,10 @@ The universal Xcode 26.6 (the build that ships both x86_64 and arm64) runs insid
 
 What I have not tried yet: the iOS Simulator, signing, and debugging on a real device.
 
+## The LSM app
+
+Open **LSM** from your app menu (or run `lsm-launcher`). It lists every Mac app with its icon, opens them, and installs `.dmg`, `.pkg` and `.zip` files you pick or drop on it. Right-click an app to put it in your app menu, pin it to GNOME's dash, put it on the desktop, open it at login, or give it a Hyprland shortcut. LSM picks what fits your desktop. On Omarchy, Xcode then opens from Walker like any other program. Details are in the [LSM app guide](https://janoschbl.github.io/LSM/launcher.html).
+
 ## Works today
 
 | Distro | Status |
@@ -54,7 +58,6 @@ Nothing below is promised for a date. This is what I want to build, roughly in o
 
 - **Tiling by default.** Mac windows currently need a float rule in Hyprland. I want them to behave like any other window in your tiling layout.
 - **Ubuntu, Debian and Fedora on real hardware.** Alpha packages exist now. Next is booting macOS with them on stock installs.
-- **A custom app launcher and installer**, so you can pick and install Mac apps without the terminal.
 - **Smoother animation and lower input latency.**
 - **Cleaner rendering** when Mac windows overlap, and shared folders between Linux and macOS.
 
@@ -71,9 +74,11 @@ Every push to `main` publishes a [prerelease](https://github.com/janoschbl/LSM/r
 ```sh
 sudo apt install ./lsm_<version>_amd64.deb          # Ubuntu 22.04+, Debian 12+
 sudo dnf install ./lsm-<version>.x86_64.rpm         # Fedora 43+
-chmod +x LSM-<version>-x86_64.AppImage              # any distro, including Arch
+chmod +x LSM-<version>-x86_64.AppImage              # any distro; run it without arguments for the app
 ./LSM-<version>-x86_64.AppImage doctor
 ```
+
+On Arch and Omarchy, `packaging/arch/PKGBUILD` builds a native package: `cd packaging/arch && makepkg -si`.
 
 Check the download with `sha256sum -c SHA256SUMS` and `gh attestation verify <file> -R janoschbl/LSM`. Details are in the [install guide](https://janoschbl.github.io/LSM/install.html).
 

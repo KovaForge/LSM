@@ -53,7 +53,8 @@ cmake --install "$work/sdl-build" --prefix "$work/sdl"
 archive=LSM-linux-x86_64
 stage="$work/$archive"
 cmake -S "$root" -B "$work/lsm-build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_PREFIX_PATH="$work/sdl" -DLSM_BUILD_VERSION="$version" -DLSM_LAUNCHER=ON
+    -DCMAKE_PREFIX_PATH="$work/sdl" -DLSM_BUILD_VERSION="$version" -DLSM_LAUNCHER=ON \
+    -DCMAKE_INSTALL_PREFIX=/usr
 cmake --build "$work/lsm-build"
 cmake --install "$work/lsm-build" --prefix "$stage" --strip
 install -Dm644 "$sdl/LICENSE.txt" "$stage/share/licenses/lsm/SDL-LICENSE.txt"
