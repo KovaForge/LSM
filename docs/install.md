@@ -15,7 +15,7 @@ LSM is tested on **Omarchy 4** with Hyprland. Packages for other distros exist a
 On Omarchy, install the build tools, then install [reims-vgpu](https://github.com/steelbrain/reims-vgpu), which provides the GPU layer and the `reims-ctl` tool LSM drives:
 
 ```sh
-sudo pacman -S --needed sdl3 cmake ninja gcc openssh
+sudo pacman -S --needed sdl3 gtk4 cmake ninja gcc openssh
 git clone https://github.com/steelbrain/reims-vgpu
 reims-vgpu/scripts/install-ctl.sh
 ```
@@ -25,8 +25,10 @@ reims-vgpu/scripts/install-ctl.sh
 ```{warning}
 These packages are **alpha builds and not verified on real hardware**. CI installs each one in
 Ubuntu 22.04, 24.04 and 26.04, Debian 12 and 13, and Fedora 43 and 45 containers, runs
-`lsm doctor` and `lsm desktop`, and uninstalls it again. Those checks do not start a VM, use KVM,
-or touch a GPU. Booting macOS has only been tested on Omarchy.
+`lsm doctor`, checks that the LSM app loads with that distro's GTK, sets up app menu entries,
+login entries, desktop icons and Hyprland shortcuts in a scratch home, and uninstalls it again.
+Those checks do not start a VM, use KVM, or touch a GPU. Booting macOS has only been tested on
+Omarchy.
 ```
 
 Every push to `main` publishes a [prerelease](https://github.com/janoschbl/LSM/releases) named
@@ -36,7 +38,7 @@ Every push to `main` publishes a [prerelease](https://github.com/janoschbl/LSM/r
 | --- | --- | --- |
 | `lsm_<version>_amd64.deb` | Ubuntu 22.04+, Debian 12+ and derivatives | `sudo apt install ./lsm_<version>_amd64.deb` |
 | `lsm-<version>.x86_64.rpm` | Fedora 43+ | `sudo dnf install ./lsm-<version>.x86_64.rpm` |
-| `LSM-<version>-x86_64.AppImage` | Any x86-64 distro with glibc 2.34+, including Arch | `chmod +x` it, then run it like `lsm` |
+| `LSM-<version>-x86_64.AppImage` | Any x86-64 distro with glibc 2.34+ and GTK 4.6+ | `chmod +x` it. Without arguments it opens the LSM app; with arguments it's `lsm` |
 | `LSM-linux-x86_64.tar.gz` | Anywhere, without root for LSM itself | Extract, run `bash runtime-deps.sh --install`, use `bin/lsm` |
 
 Check what you downloaded before you install it:
@@ -46,7 +48,8 @@ sha256sum -c --ignore-missing SHA256SUMS
 gh attestation verify lsm_<version>_amd64.deb -R janoschbl/LSM   # built by this repo's workflow
 ```
 
-The `.deb` and `.rpm` install `lsm` to `/usr/bin` and pull in the libraries it needs. For the
+The `.deb` and `.rpm` install `lsm` and the LSM app (`lsm-launcher`, **LSM** in the app menu) to
+`/usr/bin` and pull in the libraries they need, GTK 4 included. For the
 AppImage, copy it to `~/.local/bin/lsm` so `lsm` works as a command and launcher entries from
 `lsm desktop` keep pointing at it. The AppImage needs FUSE; without it, run it with
 `--appimage-extract-and-run`.
@@ -58,6 +61,19 @@ To remove LSM, run `sudo apt remove lsm` or `sudo dnf remove lsm`, or delete the
 extracted directory. Your VM and settings in `~/.local/share/lsm` and `~/.local/share/reims-ctl`
 stay until you delete them.
 
+## Arch Linux and Omarchy
+
+`packaging/arch/PKGBUILD` builds the `lsm-git` package from Git, against Arch's own SDL3 and GTK 4:
+
+```sh
+git clone https://github.com/janoschbl/LSM.git
+cd LSM/packaging/arch
+makepkg -si
+```
+
+It builds `main`. Set `LSM_BRANCH=dev` to build another branch, or `LSM_GIT=file:///path/to/clone`
+to build a local clone. `sudo pacman -R lsm-git` removes it.
+
 ## Build from source
 
 ```sh
@@ -68,7 +84,9 @@ cmake --build build
 cmake --install build --prefix "$HOME/.local"
 ```
 
-Add `~/.local/bin` to your `PATH` if it is not there already.
+Add `~/.local/bin` to your `PATH` if it is not there already. The LSM app is built when GTK 4.6
+or newer is installed (`libgtk-4-dev` on Debian and Ubuntu, `gtk4-devel` on Fedora, `gtk4` on Arch).
+`-DLSM_LAUNCHER=OFF` skips it.
 
 To run the tests, which need no VM, use `ctest --test-dir build --output-on-failure`. The package builds run them too.
 

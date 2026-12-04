@@ -37,20 +37,21 @@ appdir="$tools/LSM.AppDir"
 mkdir -p "$appdir/usr"
 cp -a "$stage/bin" "$stage/share" "$appdir/usr/"
 install -Dm644 "$stage/BUILDINFO" "$appdir/usr/share/doc/lsm/BUILDINFO"
-ln -s usr/bin/lsm "$appdir/AppRun"
+# No arguments (a double-click) or files: the LSM app. Anything else: the lsm command, so
+# launchers that run "<AppImage> open <app>" keep working.
+cat > "$appdir/AppRun" <<'APPRUN'
+#!/bin/sh
+here=$(dirname "$(readlink -f "$0")")
+case ${1-} in
+    ''|*.dmg|*.DMG|*.pkg|*.PKG|*.mpkg|*.zip) exec "$here/usr/bin/lsm-launcher" "$@" ;;
+esac
+exec "$here/usr/bin/lsm" "$@"
+APPRUN
+chmod 755 "$appdir/AppRun"
 cp "$stage/share/icons/hicolor/scalable/apps/lsm-mac.svg" "$appdir/lsm-mac.svg"
 ln -s lsm-mac.svg "$appdir/.DirIcon"
-# A terminal entry: lsm is a command-line tool that opens Mac app windows.
-cat > "$appdir/lsm.desktop" <<'DESKTOP'
-[Desktop Entry]
-Type=Application
-Name=LSM (alpha)
-Comment=Linux Subsystem for macOS, alpha preview
-Exec=lsm doctor
-Icon=lsm-mac
-Terminal=true
-Categories=Utility;System;
-DESKTOP
+# The LSM app's entry. It needs the host's GTK 4 (4.6 or newer).
+sed 's/^Exec=.*/Exec=lsm-launcher %F/' "$stage/share/applications/io.github.janoschbl.LSM.desktop" > "$appdir/io.github.janoschbl.LSM.desktop"
 image="$out/LSM-$version-x86_64.AppImage"
 # mksquashfs takes its timestamps from SOURCE_DATE_EPOCH when build.sh sets it.
 mksquashfs "$appdir" "$tools/lsm.squashfs" -root-owned -noappend -no-xattrs -comp zstd -quiet

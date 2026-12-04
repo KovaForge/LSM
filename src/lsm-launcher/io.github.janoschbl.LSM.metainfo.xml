@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.janoschbl.LSM</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <name>LSM</name>
+  <summary>Open and manage your Mac apps</summary>
+  <description>
+    <p>
+      LSM, the Linux Subsystem for macOS, runs macOS in a virtual machine and shows each Mac app
+      as its own window on your Linux desktop. This app lists your Mac apps, opens them, installs
+      new ones from .dmg and .pkg files, and adds them to your app menu, dock and keyboard
+      shortcuts like any other program.
+    </p>
+    <p>LSM is alpha software.</p>
+  </description>
+  <launchable type="desktop-id">io.github.janoschbl.LSM.desktop</launchable>
+  <url type="homepage">https://github.com/janoschbl/LSM</url>
+  <developer id="io.github.janoschbl">
+    <name>janoschbl</name>
+  </developer>
+  <content_rating type="oars-1.1"/>
+</component>

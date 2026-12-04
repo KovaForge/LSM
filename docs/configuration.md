@@ -7,6 +7,15 @@
 | Setting | Values | Effect |
 | --- | --- | --- |
 | `window-mode` | `floating` (default), `tiled` | `tiled` is experimental. Hyprland tiles macOS windows like any other app. See [Tiling](hyprland.md#tile-app-windows-experimental). |
+| `start-at-login` | `no` (default), `yes` | Starts macOS when you log in, so Mac apps open in seconds. Writes `~/.config/autostart/lsm.desktop`, or an `exec-once` hook on Hyprland without uwsm. |
+
+The LSM app and `lsm app` also keep these in the same file. Change them through the app or `lsm app`, which also update the files that depend on them:
+
+| Key | Holds |
+| --- | --- |
+| `login-apps` | The bundle IDs that open when you log in. |
+| `shortcut.<bundle id>` | That app's Hyprland shortcut, like `SUPER + ALT + X`. |
+| `menu-new-apps` | `no` keeps apps you install in the LSM app out of the app menu. |
 
 Each setting can be overridden by a variable, such as `LSM_WINDOW_MODE=tiled`.
 

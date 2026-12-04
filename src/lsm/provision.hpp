@@ -49,7 +49,4 @@ private:
     int ssh_port_;
 };
 
-// The folder holding lsm-guest/ (the scripts that run inside macOS).
-std::string guest_scripts_dir();
-
 } // namespace lsm::lnx

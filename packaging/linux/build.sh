@@ -30,7 +30,7 @@ apt-get update
 apt-get install -y --no-install-recommends ca-certificates curl g++ cmake ninja-build pkg-config \
     libwayland-dev libwayland-bin libxkbcommon-dev libdecor-0-dev \
     libx11-dev libxcursor-dev libxext-dev libxi-dev libxfixes-dev libxrandr-dev libxss-dev libxtst-dev \
-    libegl-dev libgl-dev squashfs-tools
+    libegl-dev libgl-dev squashfs-tools libgtk-4-dev
 
 sdl_version=3.4.20
 sdl_hash=f3bb06f55bed9557227a700af2ea62e49497ebdf58037732a731a5fb3ef8581f
@@ -53,7 +53,8 @@ cmake --install "$work/sdl-build" --prefix "$work/sdl"
 archive=LSM-linux-x86_64
 stage="$work/$archive"
 cmake -S "$root" -B "$work/lsm-build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_PREFIX_PATH="$work/sdl" -DLSM_BUILD_VERSION="$version"
+    -DCMAKE_PREFIX_PATH="$work/sdl" -DLSM_BUILD_VERSION="$version" -DLSM_LAUNCHER=ON \
+    -DCMAKE_INSTALL_PREFIX=/usr
 cmake --build "$work/lsm-build"
 ctest --test-dir "$work/lsm-build" --output-on-failure
 cmake --install "$work/lsm-build" --prefix "$stage" --strip
@@ -61,11 +62,13 @@ install -Dm644 "$sdl/LICENSE.txt" "$stage/share/licenses/lsm/SDL-LICENSE.txt"
 install -m 644 "$root/packaging/linux/INSTALL.md" "$stage/INSTALL.md"
 install -m 644 "$root/packaging/linux/runtime-deps.sh" "$stage/runtime-deps.sh"
 [[ $("$stage/bin/lsm" --version) == "lsm $version" ]]
+[[ $("$stage/bin/lsm-launcher" --version) == "lsm-launcher $version" ]]
 
 {
     printf 'lsm_version=%s\nlsm_commit=%s\n' "$version" "$GITHUB_SHA"
     printf 'sdl_version=%s\nsdl_sha256=%s\n' "$sdl_version" "$sdl_hash"
     printf 'compiler=%s\nlibc=%s\n' "$(g++ -dumpfullversion)" "$(getconf GNU_LIBC_VERSION)"
+    printf 'gtk_built_against=%s\ngtk_api=4.6\n' "$(pkg-config --modversion gtk4)"
     printf 'status=alpha, not verified on real hardware outside Omarchy\n'
 } > "$stage/BUILDINFO"
 mkdir -p "$out"

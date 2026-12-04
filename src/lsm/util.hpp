@@ -39,6 +39,10 @@ std::string qmp_socket(const std::string& vm, const char* channel);
 // The running QEMU's -qmp unix socket whose name ends in -<channel>.sock; empty when none.
 std::string running_qmp_socket(const std::string& vm, const char* channel);
 std::string guest_key();      // the runtime's SSH key (made by setup)
+// The folder holding lsm-guest/ (the scripts that run inside macOS).
+std::string guest_scripts_dir();
+// The running binary's folder (/proc/self/exe's parent).
+std::string self_dir();
 
 // A child process with its stdin/stdout (stderr merged into stdout) as pipes.
 struct Proc {

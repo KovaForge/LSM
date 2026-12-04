@@ -5,9 +5,13 @@
 //   lsm run [app ...]              starts the runtime and shows its app windows (stays running)
 //   lsm open <app>                 opens a Mac app (bundle id, name or /path) in the running session
 //   lsm install <file>             installs a .dmg/.pkg/.zip/.app into the runtime
+//   lsm apps [--refresh]           lists the Mac apps in the runtime
+//   lsm app <bundle> [what [value]] shows or changes how a Mac app sits on this desktop
 //   lsm desktop <bundle> [name]    adds a launcher entry for a Mac app
 //   lsm shell [command]            a shell (or one command) inside the runtime
 //   lsm stop                       shuts the runtime down
+#include "desktop.hpp"
+#include "library.hpp"
 #include "provision.hpp"
 #include "qmp.hpp"
 #include "sdl_presenter.hpp"
@@ -33,9 +37,6 @@ using namespace lsm::lnx;
 namespace {
 
 const std::string kVm = default_vm();
-constexpr int kSshPort = 2222;
-
-std::string sock_path() { return lsm_root() + "/lsm.sock"; }
 
 int reims(const std::string& a1, const std::vector<std::string>& rest = {}, std::string* out = nullptr) {
     std::vector<std::string> argv{reims_ctl_bin(), a1};
@@ -113,11 +114,11 @@ bool ensure_running() {
 }
 
 // The running session's control socket: one line per request ("open <app>"), one line back.
-void serve(Streamer& st, int lsock) {
+void serve(Streamer& st, SdlPresenter& view, int lsock) {
     for (;;) {
         int c = accept4(lsock, nullptr, nullptr, SOCK_CLOEXEC);
         if (c < 0) return;
-        std::thread([&st, c] {
+        std::thread([&st, &view, c] {
             std::string req;
             char buf[4096];
             ssize_t n;
@@ -133,6 +134,9 @@ void serve(Streamer& st, int lsock) {
                 reply = st.launch_app(req.substr(5), err) ? "ok" : "error " + err;
             } else if (req == "status") {
                 reply = st.debug_json();
+            } else if (req == "quit") {
+                reply = "ok";
+                view.quit();
             } else {
                 reply = "error unknown request";
             }
@@ -145,7 +149,7 @@ void serve(Streamer& st, int lsock) {
 }
 
 int listen_control() {
-    const std::string p = sock_path();
+    const std::string p = session_socket();
     fs::create_directories(lsm_root());
     unlink(p.c_str());
     int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
@@ -157,21 +161,7 @@ int listen_control() {
 }
 
 // Sends a request to a running `lsm run`. Returns false when none is running.
-bool request(const std::string& line, std::string& reply) {
-    int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    sockaddr_un a{};
-    a.sun_family = AF_UNIX;
-    std::strncpy(a.sun_path, sock_path().c_str(), sizeof(a.sun_path) - 1);
-    if (connect(s, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0) { close(s); return false; }
-    std::string l = line + "\n";
-    if (write(s, l.data(), l.size()) < 0) { close(s); return false; }
-    char buf[65536];
-    ssize_t n;
-    while ((n = read(s, buf, sizeof(buf))) > 0) reply.append(buf, static_cast<size_t>(n));
-    close(s);
-    while (!reply.empty() && reply.back() == '\n') reply.pop_back();
-    return true;
-}
+bool request(const std::string& line, std::string& reply) { return session_request(line, reply); }
 
 int cmd_run(const std::vector<std::string>& apps) {
     std::string reply;
@@ -195,7 +185,7 @@ int cmd_run(const std::vector<std::string>& apps) {
     st.start();
     int ls = listen_control();
     std::thread srv;
-    if (ls >= 0) srv = std::thread(serve, std::ref(st), ls);
+    if (ls >= 0) srv = std::thread(serve, std::ref(st), std::ref(view), ls);
     if (!apps.empty()) {
         std::thread([&st, apps] {
             for (int i = 0; i < 3000 && !st.watching(); ++i) sleep_ms(100);
@@ -209,7 +199,7 @@ int cmd_run(const std::vector<std::string>& apps) {
     view.loop();
     if (ls >= 0) { shutdown(ls, SHUT_RDWR); close(ls); }
     if (srv.joinable()) srv.detach();
-    unlink(sock_path().c_str());
+    unlink(session_socket().c_str());
     st.stop();
     return 0;
 }
@@ -246,13 +236,6 @@ int cmd_doctor() {
     line(request("status", reply), "window session (lsm run) active");
     if (rc) { std::cout << "\nreims-ctl doctor:\n"; run({reims_ctl_bin(), "doctor"}, &out, 60000); std::cout << out; }
     return all ? 0 : 1;
-}
-
-// A bundle id becomes a file name on the host (icon, launcher), so allow only what bundle ids use.
-bool valid_bundle_id(const std::string& id) {
-    bool ok = !id.empty() && id.size() <= 255 && id[0] != '.';
-    for (char c : id) ok &= std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '-' || c == '_';
-    return ok;
 }
 
 int cmd_install(const std::string& file) {
@@ -301,73 +284,144 @@ int cmd_install(const std::string& file) {
         a.push_back("wsm@127.0.0.1:Library/Caches/LSM/icons/" + f[0] + ".png");
         a.push_back(local);
         if (run(a, nullptr, 60000) != 0) log_line("install", "couldn't copy the icon of " + f[0]);
-        log_line("install", "add it to your launcher: lsm desktop " + f[0] + " " + sh_quote(f[1]));
+        log_line("install", "add it to your app menu: lsm app " + f[0] + " menu on");
     }
+    // The library (and the launcher) see the new apps right away.
+    std::vector<MacApp> apps;
+    std::string err;
+    if (rc == 0 && refresh_catalog(apps, err)) update_entries(detect_desktop(), apps);
+    else if (rc == 0) log_line("install", "couldn't update the app list: " + err);
     return rc;
 }
 
-// Quote one Exec argument per the Desktop Entry spec, then escape it as a string value.
-std::string desktop_exec_arg(const std::string& s) {
-    std::string q = "\"";
-    for (char c : s) {
-        if (c == '"' || c == '`' || c == '$' || c == '\\') q += '\\';
-        q += c;
+int cmd_apps(const std::vector<std::string>& rest) {
+    bool refresh = false, tsv = false;
+    for (auto& r : rest) {
+        if (r == "--refresh") refresh = true;
+        else if (r == "--tsv") tsv = true;
+        else { std::cerr << "Usage: lsm apps [--refresh] [--tsv]\n"; return 2; }
     }
-    q += '"';
-    std::string out;
-    for (char c : q) {
-        if (c == '\\') out += "\\\\";
-        else if (c == '%') out += "%%";
-        else out += c;
-    }
-    return out;
-}
-
-int cmd_desktop(const std::string& bundle, std::string name) {
-    if (name.empty()) name = bundle;
-    // The bundle id becomes a file name and the name a desktop entry value. Keep both on one line.
-    if (!valid_bundle_id(bundle)) { std::cerr << "Expected a bundle id such as com.apple.Safari, got: " << bundle << "\n"; return 2; }
-    for (char c : name)
-        if (static_cast<unsigned char>(c) < 0x20 || c == 0x7f) { std::cerr << "The name can't contain control characters.\n"; return 2; }
-    const char* xdg = std::getenv("XDG_DATA_HOME");
-    const char* home = std::getenv("HOME");
-    if (!(xdg && *xdg) && !(home && *home)) { std::cerr << "Set HOME or XDG_DATA_HOME.\n"; return 1; }
-    std::string apps = (xdg && *xdg ? std::string(xdg) : std::string(home) + "/.local/share") + "/applications";
-    char exe[4096];
-    ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
-    if (n <= 0) return 1;
-    exe[n] = 0;
-    // Inside an AppImage, /proc/self/exe is in a mount that goes away on exit. Launch the AppImage itself.
-    const char* appimage = std::getenv("APPIMAGE");
-    const bool in_appimage = appimage && *appimage && fs::exists(appimage);
-    const std::string launcher = in_appimage ? std::string(appimage) : std::string(exe);
-    // Update existing launchers in place so their pinned desktop IDs still work.
-    std::string legacy = apps + "/wsm-" + bundle + ".desktop";
-    std::string file = fs::exists(legacy) ? legacy : apps + "/lsm-" + bundle + ".desktop";
-    std::string icon = lsm_root() + "/icons/" + bundle + ".png";
-    if (!fs::exists(icon)) {
-        const fs::path packaged = fs::path(exe).parent_path() / "../share/icons/hicolor/scalable/apps/lsm-mac.svg";
-        const std::string source_icon = LSM_SOURCE_DIR "/assets/branding/lsm-mac.svg";
-        std::error_code ec;
-        if (fs::exists(packaged) && in_appimage) {
-            icon = lsm_root() + "/icons/lsm-mac.svg";
-            fs::create_directories(lsm_root() + "/icons", ec);
-            fs::copy_file(packaged, icon, fs::copy_options::overwrite_existing, ec);
-            if (ec) icon = "lsm-mac";
-        } else if (fs::exists(packaged)) {
-            icon = fs::weakly_canonical(packaged, ec).string();
-        } else {
-            icon = fs::exists(source_icon) ? source_icon : "lsm-mac";
-        }
-    }
-    if (!write_file(file,
-               "[Desktop Entry]\nType=Application\nName=" + name + "\nComment=macOS app (LSM)\nExec=" +
-                   desktop_exec_arg(launcher) + " open " + bundle + "\nIcon=" + icon +
-                   "\nCategories=Utility;\nStartupWMClass=lsm-mac\n")) {
-        std::cerr << "Couldn't write " << file << "\n";
+    std::vector<MacApp> apps = load_catalog();
+    HostDesktop d = detect_desktop();
+    if (refresh) {
+        std::string err;
+        if (!runtime_running()) { std::cerr << "macOS isn't running; start it with: lsm run\n"; return 1; }
+        if (!refresh_catalog(apps, err)) { std::cerr << "Couldn't list the apps: " << err << "\n"; return 1; }
+        update_entries(d, apps);
+    } else if (apps.empty()) {
+        std::cerr << "No app list yet. Start macOS (lsm run) and run: lsm apps --refresh\n";
         return 1;
     }
-    std::cout << "wrote " << file << "\n";
+    std::sort(apps.begin(), apps.end(), [](const MacApp& a, const MacApp& b) {
+        return a.system != b.system ? !a.system : a.name < b.name;
+    });
+    for (auto& a : apps) {
+        AppIntegration in = integration(d, a.id);
+        if (tsv) {
+            std::cout << a.id << "\t" << a.name << "\t" << a.version << "\t" << a.path << "\t" << (a.system ? 1 : 0) << "\t"
+                      << (in.menu ? 1 : 0) << "\t" << (in.login ? 1 : 0) << "\t" << (in.pinned ? 1 : 0) << "\t"
+                      << (in.desktop_icon ? 1 : 0) << "\t" << in.shortcut << "\n";
+            continue;
+        }
+        std::string marks;
+        if (in.menu) marks += " [menu]";
+        if (in.pinned) marks += " [pinned]";
+        if (in.desktop_icon) marks += " [desktop]";
+        if (in.login) marks += " [login]";
+        if (!in.shortcut.empty()) marks += " [" + in.shortcut + "]";
+        std::cout << a.name << (a.version.empty() ? "" : " " + a.version) << "  (" << a.id << ")" << marks << "\n";
+    }
+    return 0;
+}
+
+// What LSM can do on this desktop, one "key: value" per line.
+int cmd_integration() {
+    HostDesktop d = detect_desktop();
+    std::cout << "distro: " << (d.distro_name.empty() ? "unknown" : d.distro_name) << " (" << d.distro_id
+              << (d.distro_like.empty() ? "" : ", like " + d.distro_like) << ")\n"
+              << "desktop: " << d.kind_name() << (d.desktop.empty() ? "" : " (XDG_CURRENT_DESKTOP=" + d.desktop + ")") << "\n"
+              << "app menu: " << d.apps_dir << ", shown in " << d.menu_name() << "\n"
+              << "open at login: " << (d.xdg_autostart ? "XDG autostart (" + std::string(std::getenv("XDG_CONFIG_HOME") ? "$XDG_CONFIG_HOME" : "~/.config") + "/autostart/lsm.desktop)"
+                                                       : "Hyprland start hook in " + d.hypr_file) << "\n"
+              << "pin: " << (d.can_pin ? "yes, to " + d.pin_name() : "no") << "\n"
+              << "desktop icons: " << (d.can_desktop_icon ? "yes, in " + d.desktop_dir : "no") << "\n"
+              << "keyboard shortcuts: " << (d.can_shortcut ? "yes, in " + d.hypr_file : "no") << "\n"
+              << "launchers run: " << lsm_command() << "\n";
+    return 0;
+}
+
+bool on_off(const std::string& v, bool& out) {
+    if (v == "on" || v == "yes" || v == "true" || v == "1") { out = true; return true; }
+    if (v == "off" || v == "no" || v == "false" || v == "0") { out = false; return true; }
+    return false;
+}
+
+// lsm app <bundle> [menu|pin|desktop|login|shortcut [value]]
+int cmd_app(const std::vector<std::string>& rest) {
+    static const char* kUsage =
+        "Usage: lsm app <bundle id> [menu|pin|desktop|login on|off] [shortcut \"SUPER + ALT + X\"|off]\n";
+    if (rest.empty() || !valid_bundle_id(rest[0])) { std::cerr << kUsage; return 2; }
+    const std::string& id = rest[0];
+    HostDesktop d = detect_desktop();
+    auto apps = load_catalog();
+    const MacApp* app = find_app(apps, id);
+    if (rest.size() == 1) {
+        AppIntegration in = integration(d, id);
+        if (app) std::cout << app->name << " " << app->version << " (" << app->path << ")\n";
+        std::cout << "menu: " << (in.menu ? "on" : "off") << "\n";
+        if (d.can_pin) std::cout << "pin: " << (in.pinned ? "on" : "off") << "\n";
+        if (d.can_desktop_icon || in.desktop_icon) std::cout << "desktop: " << (in.desktop_icon ? "on" : "off") << "\n";
+        std::cout << "login: " << (in.login ? "on" : "off") << "\n";
+        if (d.can_shortcut) std::cout << "shortcut: " << (in.shortcut.empty() ? "off" : in.shortcut) << "\n";
+        return 0;
+    }
+    if (rest.size() != 3) { std::cerr << kUsage; return 2; }
+    const std::string& what = rest[1];
+    std::string err;
+    bool ok;
+    if (what == "shortcut") {
+        std::string keys = rest[2] == "off" ? "" : rest[2];
+        if (!keys.empty()) {
+            if (std::string c = shortcut_conflict(keys, id); !c.empty())
+                std::cerr << "Note: " << normalize_shortcut(keys) << " is also bound to: " << c << "\n";
+        }
+        ok = set_shortcut(d, id, app, keys, err);
+    } else {
+        bool on;
+        if (!on_off(rest[2], on)) { std::cerr << kUsage; return 2; }
+        if (what == "menu") ok = set_menu(d, id, app, on, err);
+        else if (what == "pin") ok = set_pinned(d, id, app, on, err);
+        else if (what == "desktop") ok = set_desktop_icon(d, id, app, on, err);
+        else if (what == "login") ok = set_login(d, id, on, err);
+        else { std::cerr << kUsage; return 2; }
+    }
+    if (!ok) { std::cerr << err << "\n"; return 1; }
+    if (!app) std::cerr << "Note: " << id << " isn't in the app list (lsm apps --refresh); it's named by its id.\n";
+    std::cout << id << " " << what << " = " << (what == "shortcut" && rest[2] != "off" ? normalize_shortcut(rest[2]) : rest[2]) << "\n";
+    return 0;
+}
+
+// The older form: lsm desktop <bundle> [name] adds a menu entry, --remove takes it away.
+int cmd_desktop(const std::vector<std::string>& rest) {
+    if (rest.empty()) { std::cerr << "Usage: lsm desktop <bundle id> [name] | lsm desktop --remove <bundle id>\n"; return 2; }
+    const bool remove = rest[0] == "--remove";
+    if (remove && rest.size() != 2) { std::cerr << "Usage: lsm desktop --remove <bundle id>\n"; return 2; }
+    const std::string id = remove ? rest[1] : rest[0];
+    if (!valid_bundle_id(id)) { std::cerr << "Expected a bundle id such as com.apple.Safari, got: " << id << "\n"; return 2; }
+    auto apps = load_catalog();
+    MacApp named;
+    const MacApp* app = find_app(apps, id);
+    if (!remove && rest.size() > 1) {
+        for (char c : rest[1])
+            if (static_cast<unsigned char>(c) < 0x20 || c == 0x7f) { std::cerr << "The name can't contain control characters.\n"; return 2; }
+        named = app ? *app : MacApp{id, "", "", "", "", false};
+        named.name = rest[1];
+        app = &named;
+    }
+    HostDesktop d = detect_desktop();
+    std::string err;
+    if (!set_menu(d, id, app, !remove, err)) { std::cerr << err << "\n"; return 1; }
+    std::cout << (remove ? "removed " : "wrote ") << d.apps_dir << "/" << (fs::exists(d.apps_dir + "/wsm-" + id + ".desktop") ? "wsm-" : "lsm-") << id << ".desktop\n";
     return 0;
 }
 
@@ -379,6 +433,9 @@ int cmd_config(const std::vector<std::string>& rest) {
          "floating (default): windows keep macOS's sizes. tiled (experimental, Hyprland): windows tile\n"
          "    like any other app and macOS follows their size; small and fixed-size windows float.\n"
          "    Takes effect at the next `lsm run`."},
+        {"start-at-login", {"no", "yes"},
+         "yes: start macOS when you log in, so Mac apps open in seconds. Apps set to open at login\n"
+         "    (lsm app <bundle> login on) start macOS anyway."},
     };
     auto find = [&](const std::string& k) -> const Key* {
         for (auto& key : keys) if (k == key.name) return &key;
@@ -401,6 +458,12 @@ int cmd_config(const std::vector<std::string>& rest) {
         std::cerr << "\n";
         return 2;
     }
+    if (std::string(k->name) == "start-at-login") {
+        std::string err;
+        if (!set_start_at_login(detect_desktop(), rest[1] == "yes", err)) { std::cerr << err << "\n"; return 1; }
+        std::cout << k->name << " = " << rest[1] << "\n";
+        return 0;
+    }
     if (!set_setting(k->name, rest[1] == k->values.front() ? "" : rest[1])) { std::cerr << "Can't write " << config_path() << "\n"; return 1; }
     std::cout << k->name << " = " << rest[1] << "\n";
     std::string reply;
@@ -417,10 +480,15 @@ void usage() {
         "  lsm run [app ...]              start the runtime and show its app windows\n"
         "  lsm open <app>                 open a Mac app: bundle id (com.apple.Safari), name, or /path\n"
         "  lsm install <file>             install a .dmg/.pkg/.zip/.app into the runtime\n"
-        "  lsm desktop <bundle> [name]    add a launcher entry for a Mac app\n"
+        "  lsm apps [--refresh]           list the Mac apps (--refresh asks the running macOS)\n"
+        "  lsm app <bundle> [what value]  show or change how an app sits on this desktop:\n"
+        "                                 menu|pin|desktop|login on|off, shortcut \"SUPER + ALT + X\"|off\n"
+        "  lsm integration                what this distro and desktop support\n"
+        "  lsm desktop <bundle> [name]    add a launcher entry for a Mac app (--remove takes it away)\n"
+        "  lsm-launcher                   the LSM app: all of the above in a window\n"
         "  lsm shell [command]            shell (or one command) inside the runtime\n"
         "  lsm stop                       shut the runtime down\n"
-        "  lsm config [key [value]]       show or change a setting (window-mode: floating|tiled)\n"
+        "  lsm config [key [value]]       show or change a setting (window-mode, start-at-login)\n"
         "  lsm --version                  print the version\n\n"
         "By using `lsm setup --accept-license` you accept Apple's macOS Software License Agreement\n"
         "(https://www.apple.com/legal/sla/). Run macOS only on hardware its license allows.\n";
@@ -434,6 +502,9 @@ int main(int argc, char** argv) {
     if (args[0] == "--version" || args[0] == "version") { std::cout << "lsm " LSM_VERSION "\n"; return 0; }
     const std::string cmd = args[0];
     std::vector<std::string> rest(args.begin() + 1, args.end());
+    // These take no arguments: `lsm stop --help` must not shut macOS down.
+    for (const char* bare : {"doctor", "status", "stop", "integration"})
+        if (cmd == bare && !rest.empty()) { usage(); return 2; }
     if (cmd == "doctor") return cmd_doctor();
     if (cmd == "setup") {
         Provisioner p(kVm, kSshPort);
@@ -449,7 +520,10 @@ int main(int argc, char** argv) {
     if (cmd == "run") return cmd_run(rest);
     if (cmd == "open" && rest.size() == 1) return cmd_open(rest[0]);
     if (cmd == "install" && rest.size() == 1) return cmd_install(rest[0]);
-    if (cmd == "desktop" && !rest.empty()) return cmd_desktop(rest[0], rest.size() > 1 ? rest[1] : "");
+    if (cmd == "desktop") return cmd_desktop(rest);
+    if (cmd == "apps") return cmd_apps(rest);
+    if (cmd == "app") return cmd_app(rest);
+    if (cmd == "integration") return cmd_integration();
     if (cmd == "status") { std::string r; if (!request("status", r)) { std::cout << "no session\n"; return 1; } std::cout << r << "\n"; return 0; }
     if (cmd == "shell") {
         auto a = ssh_argv(kSshPort);
@@ -467,6 +541,7 @@ int main(int argc, char** argv) {
     if (cmd == "config") return cmd_config(rest);
     if (cmd == "stop") {
         std::string r;
+        request("quit", r);   // close the window session first
         QmpClient(vm_dir(kVm) + "/qmp.sock").execute("{\"execute\":\"cont\"}", r);   // a paused guest can't hear the power button
         return reims("stop", {kVm}) == 0 ? 0 : 1;
     }

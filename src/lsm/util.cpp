@@ -205,6 +205,25 @@ std::string qmp_socket(const std::string& vm, const char* channel) {
 
 std::string guest_key() { return lsm_root() + "/guest/id_ed25519"; }
 
+std::string self_dir() {
+    char exe[4096];
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    if (n <= 0) return {};
+    exe[n] = 0;
+    return fs::path(exe).parent_path().string();
+}
+
+std::string guest_scripts_dir() {
+    if (std::string e = env("GUEST_DIR"); !e.empty()) return e;
+    // Next to the binary (installed: <prefix>/share/lsm/lsm-guest), else the source tree.
+    if (std::string d = self_dir(); !d.empty()) {
+        fs::path p(d);
+        for (auto c : {p / "../share/lsm/lsm-guest", p / "lsm-guest"})
+            if (fs::exists(c / "provision")) return fs::weakly_canonical(c).string();
+    }
+    return LSM_SOURCE_DIR "/src/lsm-guest";
+}
+
 bool spawn(const std::vector<std::string>& argv, Proc& p) {
     int in[2], out[2];
     if (pipe2(in, O_CLOEXEC) != 0) return false;

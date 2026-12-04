@@ -52,6 +52,56 @@ check_lsm() { # lsm_executable expected_guest_dir
     rm -rf "$scratch/data"
 }
 
+# The LSM app: it links GTK 4, and every symbol it uses must exist in this distro's GTK.
+check_launcher() { # launcher_executable
+    local launcher=$1 deps
+    deps=$(ldd "$launcher")
+    printf '%s\n' "$deps" | grep -E 'gtk|not found' || true
+    [[ $deps != *'not found'* && $deps == *'libgtk-4.so.1'* ]]
+    [[ $(LD_BIND_NOW=1 "$launcher" --version) == "lsm-launcher $version" ]]
+}
+
+# How a Mac app becomes a normal program, per desktop, in an isolated home.
+check_integration() { # lsm_executable
+    local lsm=$1 h="$scratch/integration"
+    rm -rf "$h"
+    mkdir -p "$h/home/Desktop" "$h/config/hypr" "$h/data"
+    local env=(env -u LSM_ROOT -u WSM_ROOT -u HYPRLAND_INSTANCE_SIGNATURE HOME="$h/home" XDG_CONFIG_HOME="$h/config"
+        XDG_DATA_HOME="$h/data" XDG_RUNTIME_DIR="$scratch/session")
+    local entry="$h/data/applications/lsm-com.apple.Safari.desktop" icon="$h/home/Desktop/lsm-com.apple.Safari.desktop"
+    "${env[@]}" XDG_CURRENT_DESKTOP=GNOME "$lsm" integration | tee "$h/out"
+    grep -Fq 'desktop: GNOME' "$h/out"
+    "${env[@]}" XDG_CURRENT_DESKTOP=GNOME "$lsm" app com.apple.Safari menu on
+    grep -Fxq 'X-LSM-Bundle=com.apple.Safari' "$entry"
+    "${env[@]}" XDG_CURRENT_DESKTOP=GNOME "$lsm" app com.apple.Safari login on
+    grep -q '^Exec=.* run com.apple.Safari$' "$h/config/autostart/lsm.desktop"
+    "${env[@]}" XDG_CURRENT_DESKTOP=GNOME "$lsm" app com.apple.Safari login off
+    [[ ! -e $h/config/autostart/lsm.desktop ]]
+    "${env[@]}" XDG_CURRENT_DESKTOP=GNOME "$lsm" config start-at-login yes
+    grep -q '^Exec=.* run$' "$h/config/autostart/lsm.desktop"
+    # KDE shows launchers on the desktop; they must be executable.
+    "${env[@]}" XDG_CURRENT_DESKTOP=KDE "$lsm" app com.apple.Safari desktop on
+    [[ -x $icon ]]
+    # Taking the app out of the menu takes its desktop launcher too.
+    "${env[@]}" XDG_CURRENT_DESKTOP=KDE "$lsm" app com.apple.Safari menu off
+    [[ ! -e $entry && ! -e $icon ]]
+    # Hyprland on hyprland.conf without a systemd user session: shortcut and login start in lsm.conf.
+    printf 'monitor = , preferred, auto, 1\n' > "$h/config/hypr/hyprland.conf"
+    "${env[@]}" XDG_CURRENT_DESKTOP=Hyprland "$lsm" app com.apple.Safari login on
+    "${env[@]}" XDG_CURRENT_DESKTOP=Hyprland "$lsm" app com.apple.Safari shortcut 'super+alt+s'
+    "${env[@]}" XDG_CURRENT_DESKTOP=Hyprland "$lsm" app com.apple.Safari shortcut 'SUPER + ALT + S'
+    cat "$h/config/hypr/lsm.conf"
+    [[ $(grep -c 'lsm.conf' "$h/config/hypr/hyprland.conf") == 1 ]]
+    grep -Fxq "source = $h/config/hypr/lsm.conf" "$h/config/hypr/hyprland.conf"
+    grep -q '^bindd = SUPER ALT, S, com.apple.Safari (macOS), exec, .* open com.apple.Safari$' "$h/config/hypr/lsm.conf"
+    grep -q '^exec-once = .* run com.apple.Safari$' "$h/config/hypr/lsm.conf"
+    if "${env[@]}" XDG_CURRENT_DESKTOP=Hyprland "$lsm" app com.apple.Safari shortcut banana 2>/dev/null; then
+        echo 'shortcut accepted a key without a modifier' >&2; exit 1
+    fi
+    if "${env[@]}" "$lsm" app '../escape' menu on 2>/dev/null; then echo 'app accepted a path' >&2; exit 1; fi
+    rm -rf "$h"
+}
+
 echo '== archive'
 root="$scratch/relocated archive/LSM-linux-x86_64"
 mkdir -p "$(dirname -- "$root")"
@@ -62,12 +112,16 @@ printf '%s\n' "$dependencies"
 [[ $dependencies != *'not found'* && $dependencies != *'libSDL'* ]]
 ssh -V
 check_lsm "$root/bin/lsm" "$root/share/lsm/lsm-guest"
+check_launcher "$root/bin/lsm-launcher"
+check_integration "$root/bin/lsm"
 
 echo '== AppImage (extracted, containers have no FUSE)'
 # Downloads lose the executable bit (artifacts and release assets alike), as for users.
 install -m 755 "$appimage" "$scratch/lsm.AppImage"
 (cd -- "$scratch" && ./lsm.AppImage --appimage-extract >/dev/null)
 check_lsm "$scratch/squashfs-root/AppRun" "$scratch/squashfs-root/usr/share/lsm/lsm-guest"
+check_launcher "$scratch/squashfs-root/usr/bin/lsm-launcher"
+grep -Fxq 'Exec=lsm-launcher %F' "$scratch/squashfs-root/io.github.janoschbl.LSM.desktop"
 rm -rf "$scratch/squashfs-root"
 
 echo "== native package ($pm)"
@@ -80,6 +134,10 @@ else
 fi
 [[ $(readlink -f "$(command -v lsm)") == /usr/bin/lsm ]] # Fedora links /usr/sbin to /usr/bin.
 check_lsm /usr/bin/lsm /usr/share/lsm/lsm-guest
+check_launcher /usr/bin/lsm-launcher
+check_integration /usr/bin/lsm
+grep -Fxq 'Exec=/usr/bin/lsm-launcher %F' /usr/share/applications/io.github.janoschbl.LSM.desktop
+[[ -f /usr/share/metainfo/io.github.janoschbl.LSM.metainfo.xml ]]
 if [[ $pm == dnf ]]; then dnf remove -y lsm; else apt-get purge -y lsm; fi
-[[ ! -e /usr/bin/lsm && ! -e /usr/share/lsm ]]
+[[ ! -e /usr/bin/lsm && ! -e /usr/bin/lsm-launcher && ! -e /usr/share/lsm ]]
 echo "smoke passed for $version"
