@@ -19,3 +19,8 @@ add_subdirectory(src/lsm)
 if(NOT LSM_LAUNCHER STREQUAL "OFF")
     add_subdirectory(src/lsm-launcher)
 endif()
+
+include(CTest)
+if(BUILD_TESTING)
+    add_subdirectory(tests)
+endif()

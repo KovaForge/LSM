@@ -2,6 +2,8 @@
 // Unattended macOS setup on Linux: reims-ctl makes the VM
 // and downloads macOS from Apple, then setup drives the installer's Recovery over QMP, installs
 // macOS, and prepares the installed system for LSM (account, SSH key, auto-login).
+#include "setup_status.hpp"
+
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -40,13 +42,20 @@ private:
     bool step_install();
     bool step_wait_first_boot(bool resumed = false);
     bool step_first_boot_setup();
+    bool first_sign_in();
     bool step_finish();
 
     void say(const std::string& s) const;
     bool fail(const std::string& s) const;
+    // The setup screen's view of this run (setup_status.hpp).
+    void begin(const char* step) const;
+    void progress(int pct, int64_t done_bytes = 0, int64_t total_bytes = 0) const;
+    void publish() const;
 
     std::string vm_, vm_dir_, root_;
     int ssh_port_;
+    mutable SetupStatus st_;
+    mutable std::string reims_err_;   // the last failed reims-ctl call's last line
 };
 
 } // namespace lsm::lnx

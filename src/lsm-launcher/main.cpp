@@ -7,6 +7,7 @@
 // outlives this window). The app list and desktop integration come from lsmcore.
 #include "desktop.hpp"
 #include "library.hpp"
+#include "setup_page.hpp"
 #include "util.hpp"
 
 #include <fcntl.h>
@@ -76,10 +77,10 @@ void bg(std::function<T()> fn, std::function<void(T)> done) {
 
 // Starts lsm with these arguments in its own session, detached from this window, output to
 // $LSM_ROOT/session.log. Used for anything that must outlive the launcher (the window session).
-bool spawn_lsm_detached(const std::vector<std::string>& args) {
+bool spawn_lsm_detached(const std::vector<std::string>& args, std::string log = {}) {
     std::vector<std::string> argv{lsm_command()};
     argv.insert(argv.end(), args.begin(), args.end());
-    const std::string log = lsm_root() + "/session.log";
+    if (log.empty()) log = lsm_root() + "/session.log";
     std::error_code ec;
     fs::create_directories(lsm_root(), ec);
     if (fs::exists(log) && fs::file_size(log, ec) > (8u << 20)) fs::remove(log, ec);
@@ -143,6 +144,8 @@ struct Ui {
     GtkWidget* win = nullptr;
     GtkWidget* subtitle = nullptr;
     GtkWidget* run_btn = nullptr;
+    GtkWidget* install_btn = nullptr;
+    GtkWidget* title = nullptr;
     GtkWidget* refresh_btn = nullptr;
     GtkWidget* stack = nullptr;
     GtkWidget* search = nullptr;
@@ -170,6 +173,7 @@ struct Ui {
     std::string filter;
 
     bool set_up = false;
+    bool in_setup = false;         // the setup screen showed: keep it until "Show my Mac apps"
     bool running = false;          // QEMU up
     bool session = false;          // `lsm run` up
     bool starting = false;         // we asked for `lsm run`, not up yet
@@ -253,7 +257,7 @@ void poll_state() {
 
 void render_status() {
     std::string text;
-    if (!g->set_up) text = "macOS isn't set up yet";
+    if (!g->set_up || g->in_setup) text = lsm::launcher::setup_page_subtitle();
     else if (g->stopping) text = "Stopping macOS…";
     else if (g->starting && !g->session) text = "Starting macOS… (a minute the first time)";
     else if (g->session) {
@@ -271,14 +275,13 @@ void render_status() {
 
     // Which page.
     const char* page = "apps";
-    if (!g->set_up) {
-        page = "empty";
-        gtk_label_set_text(GTK_LABEL(g->empty_title), "Set up macOS first");
-        gtk_label_set_text(GTK_LABEL(g->empty_text),
-            "LSM downloads macOS from Apple and installs it, unattended (one to two hours). "
-            "Read Apple's macOS license (apple.com/legal/sla), then run this in a terminal:\n\n"
-            "lsm setup --accept-license");
-        gtk_button_set_label(GTK_BUTTON(g->empty_btn), "Copy the command");
+    if (!g->set_up) g->in_setup = true;
+    // Setup's screens: no search, no installing, no starting macOS.
+    for (GtkWidget* w : {g->install_btn, g->run_btn, g->refresh_btn}) gtk_widget_set_visible(w, !g->in_setup);
+    gtk_label_set_text(GTK_LABEL(g->title), g->in_setup ? "Set up macOS" : "Mac apps");
+    if (g->in_setup) {
+        page = "setup";
+        lsm::launcher::setup_page_update();
     } else if (g->apps.empty()) {
         page = "empty";
         const bool waiting = g->starting || g->running;
@@ -292,7 +295,7 @@ void render_status() {
     gtk_stack_set_visible_child_name(GTK_STACK(g->stack), page);
 
     // Banner: the list is from an earlier run and macOS is off.
-    const bool show_banner = g->set_up && !g->apps.empty() && !g->running && !g->starting;
+    const bool show_banner = g->set_up && !g->in_setup && !g->apps.empty() && !g->running && !g->starting;
     gtk_widget_set_visible(g->banner, show_banner);
     if (show_banner)
         gtk_label_set_text(GTK_LABEL(g->banner_text), "macOS is off. Open any app to start it, or start it now to update this list.");
@@ -795,7 +798,7 @@ void render_tiles() {
 
 void open_app(const std::string& id) {
     if (g->busy.count(id)) return;
-    if (!g->set_up) { toast("Set up macOS first: lsm setup --accept-license", true); return; }
+    if (!g->set_up) { toast("Set up macOS first.", true); return; }
     g->busy[id] = now_ms();
     if (!g->session) {
         // The first `lsm open` becomes the window session (and starts macOS).
@@ -955,7 +958,7 @@ void install_next(InstallJob* job) {
 
 void install_files(const std::vector<std::string>& files) {
     if (files.empty()) return;
-    if (!g->set_up) { toast("Set up macOS first: lsm setup --accept-license", true); return; }
+    if (!g->set_up) { toast("Set up macOS first.", true); return; }
     if (g->installing) { toast("Another app is being installed. Try again when it's done."); return; }
     g->installing = true;
     auto* job = new InstallJob;
@@ -1024,6 +1027,7 @@ void build_window(GtkApplication* app) {
     GtkWidget* tbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_widget_set_valign(tbox, GTK_ALIGN_CENTER);
     GtkWidget* title = gtk_label_new("Mac apps");
+    g->title = title;
     gtk_widget_add_css_class(title, "title");
     gtk_box_append(GTK_BOX(tbox), title);
     g->subtitle = gtk_label_new("");
@@ -1039,6 +1043,7 @@ void build_window(GtkApplication* app) {
     gtk_widget_set_tooltip_text(add, "Install a .dmg, .pkg or .zip (Ctrl+O). You can also drop files on this window.");
     gtk_actionable_set_action_name(GTK_ACTIONABLE(add), "app.install");
     gtk_header_bar_pack_start(GTK_HEADER_BAR(hb), add);
+    g->install_btn = add;
 
     GtkWidget* gear = gtk_button_new_from_icon_name("emblem-system-symbolic");
     gtk_widget_set_tooltip_text(gear, "Settings");
@@ -1110,24 +1115,30 @@ void build_window(GtkApplication* app) {
     g->empty_text = label("", nullptr, 0.5f);
     gtk_label_set_justify(GTK_LABEL(g->empty_text), GTK_JUSTIFY_CENTER);
     gtk_label_set_selectable(GTK_LABEL(g->empty_text), TRUE);
+    gtk_widget_set_focusable(g->empty_text, FALSE);   // else it takes focus and shows as selected
     gtk_box_append(GTK_BOX(empty), g->empty_text);
     g->empty_btn = gtk_button_new_with_label("");
     gtk_widget_add_css_class(g->empty_btn, "suggested-action");
     gtk_widget_add_css_class(g->empty_btn, "pill");
     gtk_widget_set_halign(g->empty_btn, GTK_ALIGN_CENTER);
     g_signal_connect(g->empty_btn, "clicked", G_CALLBACK(+[](GtkButton*, gpointer) {
-        if (!g->set_up) {
-            gdk_clipboard_set_text(gdk_display_get_clipboard(gdk_display_get_default()), "lsm setup --accept-license");
-            toast("Copied. Paste it into a terminal.");
-        } else {
-            start_macos();
-        }
+        start_macos();
     }), nullptr);
     gtk_box_append(GTK_BOX(empty), g->empty_btn);
 
     g->stack = gtk_stack_new();
     gtk_stack_add_named(GTK_STACK(g->stack), page, "apps");
     gtk_stack_add_named(GTK_STACK(g->stack), empty, "empty");
+    lsm::launcher::SetupHooks hooks;
+    hooks.spawn = [](const std::vector<std::string>& args, const std::string& log) { return spawn_lsm_detached(args, log); };
+    hooks.toast = [](const std::string& m, bool bad) { toast(m, bad); };
+    hooks.finished = [] {
+        g->in_setup = false;
+        g->set_up = runtime_set_up();
+        render_status();
+        poll_state();
+    };
+    gtk_stack_add_named(GTK_STACK(g->stack), lsm::launcher::setup_page_new(GTK_WINDOW(g->win), std::move(hooks)), "setup");
 
     // Toast and install bar float over the content.
     GtkWidget* overlay = gtk_overlay_new();
