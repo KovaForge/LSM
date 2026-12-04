@@ -7,6 +7,7 @@ This is what I want to build. Nothing here has a date, and the order can change.
 These exist, but are not verified on real hardware outside Omarchy.
 
 - **Release packages.** Every push to `main` builds a `.deb`, an `.rpm`, an AppImage and a `.tar.gz` and publishes them as a [GitHub prerelease](https://github.com/janoschbl/LSM/releases). See [Releases](releases.md).
+- **Setup guide in the LSM app.** The first setup needs no terminal. The guide checks the PC, takes the folder and Apple's license, and shows the download and each step. See [Set up macOS](setup.md#from-the-lsm-app). Tested against a stand-in for reims-ctl; a full run on a fresh PC is still to do.
 - **Automated install checks** in Ubuntu 22.04, 24.04 and 26.04, Debian 12 and 13, and Fedora 43 and 45 containers, on GitHub Actions and on Depot CI.
 
 ## Next
@@ -40,7 +41,6 @@ These are things that would be cool. I haven't committed to any of them.
 - Suspend and resume the VM so apps open fast.
 - A lighter runtime mode that uses less RAM and disk.
 - The iOS Simulator, and USB passthrough for debugging on a real iPhone from Xcode.
-- A setup wizard, so the first run needs no terminal.
 - Packages for the AUR and Flatpak.
 
 If you want something on this list sooner, [open an issue](https://github.com/janoschbl/LSM/issues).

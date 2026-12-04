@@ -8,6 +8,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -149,7 +150,38 @@ std::string reims_ctl_bin() {
     return "reims-ctl";
 }
 
+namespace {
+// A quoted TOML string value on a "key = \"value\"" line; empty when the line isn't that key.
+std::string toml_str(const std::string& line, const char* key) {
+    size_t i = line.find_first_not_of(" \t");
+    const size_t n = std::strlen(key);
+    if (i == std::string::npos || line.compare(i, n, key) != 0) return {};
+    i = line.find_first_not_of(" \t", i + n);
+    if (i == std::string::npos || line[i] != '=') return {};
+    const size_t q = line.find('"', i), e = q == std::string::npos ? q : line.rfind('"');
+    return (q == std::string::npos || e <= q) ? std::string() : line.substr(q + 1, e - q - 1);
+}
+} // namespace
+
 std::string vm_dir(const std::string& vm) {
+    // reims-ctl's registry names each VM's folder, which `create --dir` can put anywhere.
+    std::istringstream reg(read_file(env_or("XDG_CONFIG_HOME", home() + "/.config") + "/reims-ctl/vms.toml"));
+    std::string line, name, dir;
+    auto match = [&] { return name == vm && !dir.empty(); };
+    while (std::getline(reg, line)) {
+        if (line.find("[[vm]]") != std::string::npos) {
+            if (match()) return dir;
+            name.clear(); dir.clear();
+        } else if (std::string v = toml_str(line, "name"); !v.empty()) name = v;
+        else if (std::string v = toml_str(line, "dir"); !v.empty()) dir = v;
+    }
+    if (match()) return dir;
+    // Not made yet: where setup will make it (the setup screen's choice).
+    if (vm == "lsm-default")
+        if (std::string d = setting("vm-dir"); !d.empty()) return d;
+    return default_vm_dir(vm);
+}
+std::string default_vm_dir(const std::string& vm) {
     return env_or("XDG_DATA_HOME", home() + "/.local/share") + "/reims-ctl/vms/" + vm;
 }
 
@@ -224,6 +256,30 @@ std::string guest_scripts_dir() {
     return LSM_SOURCE_DIR "/src/lsm-guest";
 }
 
+namespace {
+// Live children (each leads its own process group), for the signal handler below. Fixed slots,
+// so the handler only reads atomics.
+std::atomic<int> g_kids[64];
+void remember_child(int pid) {
+    for (auto& k : g_kids) { int z = 0; if (k.compare_exchange_strong(z, pid)) return; }
+}
+void forget_child(int pid) {
+    for (auto& k : g_kids) { int v = pid; if (k.compare_exchange_strong(v, 0)) return; }
+}
+extern "C" void end_children(int sig) {
+    for (auto& k : g_kids) if (int pid = k.load(); pid > 0) ::kill(-pid, SIGTERM);
+    ::signal(sig, SIG_DFL);
+    ::raise(sig);
+}
+} // namespace
+
+void end_children_on_signals() {
+    struct sigaction sa{};
+    sa.sa_handler = end_children;
+    sigemptyset(&sa.sa_mask);
+    for (int sig : {SIGTERM, SIGINT, SIGHUP}) sigaction(sig, &sa, nullptr);
+}
+
 bool spawn(const std::vector<std::string>& argv, Proc& p) {
     int in[2], out[2];
     if (pipe2(in, O_CLOEXEC) != 0) return false;
@@ -249,6 +305,7 @@ bool spawn(const std::vector<std::string>& argv, Proc& p) {
     ::close(out[1]);
     if (rc != 0) { ::close(in[1]); ::close(out[0]); return false; }
     p.pid = pid;
+    remember_child(pid);
     p.in_w = in[1];
     p.out_r = out[0];
     return true;
@@ -273,11 +330,14 @@ int read_some(Proc& p, std::string& into, int wait_ms) {
 bool alive(const Proc& p) {
     if (p.pid <= 0) return false;
     int st = 0;
-    return waitpid(p.pid, &st, WNOHANG) == 0;
+    const pid_t r = waitpid(p.pid, &st, WNOHANG);
+    if (r == p.pid) forget_child(p.pid);
+    return r == 0;
 }
 
 void kill_proc(Proc& p) {
     if (p.pid > 0) {
+        forget_child(p.pid);
         ::kill(p.pid, SIGTERM);
         int st = 0;
         for (int i = 0; i < 20; ++i) {
@@ -296,8 +356,8 @@ int wait_exit(Proc& p, int64_t timeout_ms) {
     int st = 0;
     for (;;) {
         pid_t r = waitpid(p.pid, &st, WNOHANG);
-        if (r == p.pid) break;
-        if (r < 0) return 255;
+        if (r == p.pid) { forget_child(p.pid); break; }
+        if (r < 0) { forget_child(p.pid); return 255; }
         if (now_ms() > deadline) { kill_proc(p); return 255; }
         sleep_ms(10);
     }

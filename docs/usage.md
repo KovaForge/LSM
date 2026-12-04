@@ -18,6 +18,7 @@ Run these from a second terminal.
 | --- | --- |
 | `lsm doctor` | Checks the host and the runtime. |
 | `lsm setup --accept-license` | Downloads and installs macOS. See [Set up macOS](setup.md). |
+| `lsm setup --accept-license --vm-dir <dir>` | The same, with macOS in `<dir>`. Only before macOS exists. |
 | `lsm setup --repair` | Redoes only the account, SSH and auto-login step. |
 | `lsm run [app ...]` | Starts the runtime and shows its app windows. |
 | `lsm open <app>` | Opens a Mac app by bundle ID (`com.apple.Safari`), name, or path. |
@@ -45,6 +46,7 @@ The app has to support x86-64. If a launch fails, try the bundle ID instead of t
 ## Troubleshooting
 
 - Run `lsm doctor` first. It tells you what is missing.
+- If setup stops, read the end of `~/.local/share/lsm/setup.log` (from the app) or the terminal. The error names reims-ctl's reason when reims-ctl failed. Then run setup again.
 - If macOS is installed but SSH or sign-in fails, run `lsm setup --repair`.
 - If `lsm run` prints that it lost the connection, wait. It retries on its own.
 - `reims-ctl doctor` shows the GPU and QEMU state.

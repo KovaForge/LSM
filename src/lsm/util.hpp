@@ -28,8 +28,10 @@ bool set_setting(const std::string& key, const std::string& value);   // empty v
 bool tiling_enabled();
 // reims-ctl's binary: $REIMS_CTL, else ~/.cargo/bin/reims-ctl, else reims-ctl on PATH.
 std::string reims_ctl_bin();
-// The runtime's VM folder: ~/.local/share/reims-ctl/vms/<vm>.
+// The runtime's VM folder: the one reims-ctl's registry names, else (not made yet) the vm-dir
+// setting for lsm-default, else default_vm_dir().
 std::string vm_dir(const std::string& vm);
+std::string default_vm_dir(const std::string& vm);   // ~/.local/share/reims-ctl/vms/<vm>
 std::string default_vm();
 // Per-login scratch for sockets and frame dumps ($XDG_RUNTIME_DIR/lsm); created on first use.
 std::string runtime_dir();
@@ -50,6 +52,9 @@ struct Proc {
     int in_w = -1;    // write end of the child's stdin (-1 once closed)
     int out_r = -1;   // read end of the child's stdout+stderr
 };
+// SIGTERM, SIGINT and SIGHUP end LSM's children too (each runs in its own process group, so a
+// Ctrl+C or the setup screen's Stop wouldn't reach them), then LSM itself.
+void end_children_on_signals();
 // argv[0] is looked up on PATH.
 bool spawn(const std::vector<std::string>& argv, Proc& p);
 void close_in(Proc& p);

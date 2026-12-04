@@ -10,7 +10,7 @@ if(NOT GTK4_FOUND)
     return()
 endif()
 
-add_executable(lsm-launcher main.cpp)
+add_executable(lsm-launcher main.cpp setup_page.cpp)
 # Only GTK 4.6 and GLib 2.72 API (Ubuntu 22.04's), so one build runs on every supported distro.
 target_compile_definitions(lsm-launcher PRIVATE
     GDK_VERSION_MIN_REQUIRED=GDK_VERSION_4_6 GDK_VERSION_MAX_ALLOWED=GDK_VERSION_4_6

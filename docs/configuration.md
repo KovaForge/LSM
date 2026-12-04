@@ -16,6 +16,7 @@ The LSM app and `lsm app` also keep these in the same file. Change them through 
 | `login-apps` | The bundle IDs that open when you log in. |
 | `shortcut.<bundle id>` | That app's Hyprland shortcut, like `SUPER + ALT + X`. |
 | `menu-new-apps` | `no` keeps apps you install in the LSM app out of the app menu. |
+| `vm-dir` | Where setup puts macOS, set by the setup guide or `lsm setup --vm-dir`. Once macOS exists, LSM finds it through reims-ctl's list of VMs instead. |
 
 Each setting can be overridden by a variable, such as `LSM_WINDOW_MODE=tiled`.
 
@@ -30,6 +31,7 @@ Set these variables in the terminal where you run `lsm run`.
 | `LSM_KEEP_RESOLUTION=1` | Keeps a running VM at its current resolution. By default, LSM may restart the VM when the resolution has to change. |
 | `LSM_KEYBOARD=de` | Sets the macOS keyboard layout. Otherwise LSM reads `XKBLAYOUT` from `/etc/vconsole.conf`. |
 | `LSM_TILE_DEBUG=1` | Logs every window drag that tiling makes in macOS. |
+| `LSM_SKIP_SPACE_CHECK=1` | Lets setup start when the free-space check fails. |
 | `LSM_ROOT=/path` | Stores LSM's runtime state here instead of under `$XDG_DATA_HOME/lsm`, which is usually `~/.local/share/lsm`. |
 
 ## Coming from the WSM Linux port

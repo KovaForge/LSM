@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Stand-in for reims-ctl in LSM's setup tests: prints reims-ctl's download lines without downloading.
+#   FAKE_DL_STEP_S   seconds per percent (default 0.05)
+#   FAKE_DL_FAIL_AT  fail the download at this percent (once)
+#   FAKE_START       "fail" (default) or "ok"
+#   FAKE_START_S     seconds start takes (default 0)
+# Every call is appended to $XDG_DATA_HOME/reims-ctl.calls.
+set -u
+# Like reims-ctl (Rust ignores SIGPIPE): a closed output pipe doesn't end it, so only a signal
+# from LSM stops a download.
+trap '' PIPE
+data=${XDG_DATA_HOME:-$HOME/.local/share}/reims-ctl
+conf=${XDG_CONFIG_HOME:-$HOME/.config}/reims-ctl
+mkdir -p "$(dirname "$data")"
+echo "$*" >> "$data.calls"
+cmd=${1:-}; shift || true
+case $cmd in
+create)
+    name=$1; shift; dir=$data/vms/$name
+    while [[ $# -gt 0 ]]; do [[ $1 == --dir ]] && { dir=$2; shift; }; shift; done
+    mkdir -p "$data/installers"
+    part=$data/installers/InstallAssistant-26.6.2-25G83.pkg.part
+    have=$(cat "$data/installers/.fake-pct" 2>/dev/null || echo 0)
+    echo "downloading macOS 26.6.2 (25G83)"
+    for ((p=have; p<=100; p++)); do
+        echo "downloading macOS 26.6.2 (25G83): $p% of 19.7 GB"
+        echo $p > "$data/installers/.fake-pct"
+        truncate -s $((p * 1000000)) "$part"
+        if [[ -n ${FAKE_DL_FAIL_AT:-} && $p == "$FAKE_DL_FAIL_AT" && ! -e $data/installers/.failed-once ]]; then
+            touch "$data/installers/.failed-once"
+            echo "Error: Apple's CDN answered 503 Service Unavailable" >&2; exit 1
+        fi
+        sleep "${FAKE_DL_STEP_S:-0.05}"
+    done
+    echo "making the OpenCore image"
+    mkdir -p "$dir" "$conf"
+    printf 'name = "%s"\n' "$name" > "$dir/vm.toml"
+    printf '[[vm]]\nname = "%s"\ndir = "%s"\n' "$name" "$dir" >> "$conf/vms.toml"
+    echo "created $name in $dir" ;;
+start)
+    sleep "${FAKE_START_S:-0}"
+    if [[ ${FAKE_START:-fail} == fail ]]; then echo "Error: QEMU exited: no Vulkan device (fake reims-ctl)" >&2; exit 1; fi ;;
+set|stop|eject) ;;
+*) echo "fake reims-ctl: $cmd not faked" >&2; exit 2 ;;
+esac

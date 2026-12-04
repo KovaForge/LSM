@@ -8,6 +8,7 @@ add_library(lsmcore STATIC
     desktop.cpp
     library.cpp
     qmp.cpp
+    setup_status.cpp
     util.cpp
 )
 target_include_directories(lsmcore PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})

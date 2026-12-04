@@ -13,6 +13,7 @@
 #include "desktop.hpp"
 #include "library.hpp"
 #include "provision.hpp"
+#include "setup_status.hpp"
 #include "qmp.hpp"
 #include "sdl_presenter.hpp"
 #include "streamer.hpp"
@@ -477,6 +478,7 @@ void usage() {
         "  lsm doctor                     check this host and the runtime\n"
         "  lsm setup --accept-license     download macOS from Apple and set it up (unattended, ~1-2 h)\n"
         "  lsm setup --repair             only redo the account/SSH/auto-login step\n"
+        "  lsm setup ... --vm-dir <dir>   put macOS in <dir> (before it is set up)\n"
         "  lsm run [app ...]              start the runtime and show its app windows\n"
         "  lsm open <app>                 open a Mac app: bundle id (com.apple.Safari), name, or /path\n"
         "  lsm install <file>             install a .dmg/.pkg/.zip/.app into the runtime\n"
@@ -497,6 +499,7 @@ void usage() {
 } // namespace
 
 int main(int argc, char** argv) {
+    end_children_on_signals();   // `lsm run` replaces it with its own, which closes the session
     std::vector<std::string> args(argv + 1, argv + argc);
     if (args.empty() || args[0] == "-h" || args[0] == "--help" || args[0] == "help") { usage(); return args.empty() ? 1 : 0; }
     if (args[0] == "--version" || args[0] == "version") { std::cout << "lsm " LSM_VERSION "\n"; return 0; }
@@ -507,9 +510,29 @@ int main(int argc, char** argv) {
         if (cmd == bare && !rest.empty()) { usage(); return 2; }
     if (cmd == "doctor") return cmd_doctor();
     if (cmd == "setup") {
+        bool accept = false, repair = false;
+        std::string where;
+        for (size_t i = 0; i < rest.size(); ++i) {
+            if (rest[i] == "--accept-license") accept = true;
+            else if (rest[i] == "--repair") repair = true;
+            else if (rest[i] == "--vm-dir" && i + 1 < rest.size()) where = rest[++i];
+            else { usage(); return 2; }
+        }
+        if (SetupStatus st; read_setup_status(st) && setup_alive(st) && st.pid != getpid()) {
+            std::cerr << "Setup is already running (process " << st.pid << "). The LSM app shows its progress.\n";
+            return 1;
+        }
+        if (!where.empty()) {
+            if (fs::exists(vm_dir(kVm) + "/vm.toml")) {
+                std::cerr << "macOS is already in " << vm_dir(kVm) << ". Delete it with reims-ctl first to move it.\n";
+                return 2;
+            }
+            std::error_code ec;
+            set_setting("vm-dir", fs::weakly_canonical(fs::absolute(where), ec).string());
+        }
         Provisioner p(kVm, kSshPort);
-        if (!rest.empty() && rest[0] == "--repair") return p.repair_first_boot() ? 0 : 1;
-        if (rest.empty() || rest[0] != "--accept-license") {
+        if (repair) return p.repair_first_boot() ? 0 : 1;
+        if (!accept) {
             std::cerr << "Setup downloads macOS from Apple and installs it. Read Apple's macOS Software License\n"
                          "Agreement (https://www.apple.com/legal/sla/) and run: lsm setup --accept-license\n";
             return 2;

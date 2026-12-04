@@ -55,8 +55,43 @@ std::vector<std::string> split_args(const std::string& s) {
 Provisioner::Provisioner(std::string vm, int ssh_port)
     : vm_(std::move(vm)), vm_dir_(vm_dir(vm_)), root_(lsm_root()), ssh_port_(ssh_port) {}
 
-void Provisioner::say(const std::string& s) const { log_line("setup", s); }
-bool Provisioner::fail(const std::string& s) const { log_line("setup", "FAILED: " + s); return false; }
+void Provisioner::say(const std::string& s) const {
+    log_line("setup", s);
+    st_.detail = s;
+    publish();
+}
+bool Provisioner::fail(const std::string& s) const {
+    log_line("setup", "FAILED: " + s);
+    st_.state = "failed";
+    st_.error = reims_err_.empty() ? s : s + " reims-ctl said: " + reims_err_;
+    publish();
+    return false;
+}
+
+void Provisioner::publish() const {
+    if (st_.state.empty()) return;   // not a setup run (doctor, tests)
+    st_.updated_ms = static_cast<int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count());
+    write_setup_status(st_);
+}
+
+void Provisioner::begin(const char* step) const {
+    const int i = setup_step_index(step);
+    if (i < 0) return;
+    st_.step = i;
+    st_.pct = -1;
+    st_.done_bytes = st_.total_bytes = 0;
+    st_.detail = setup_steps()[i].title;
+    publish();
+}
+
+void Provisioner::progress(int pct, int64_t done_bytes, int64_t total_bytes) const {
+    if (pct == st_.pct && done_bytes == st_.done_bytes && total_bytes == st_.total_bytes) return;
+    st_.pct = pct;
+    st_.done_bytes = done_bytes;
+    st_.total_bytes = total_bytes;
+    publish();
+}
 
 bool Provisioner::ready() const { return fs::exists(root_ + "/runtime-ready"); }
 
@@ -66,6 +101,15 @@ int Provisioner::reims(const std::string& args, std::string* out) const {
     std::string acc;
     int last_pct = -1;
     int rc = lnx::run(argv, &acc, 6 * 3600 * 1000LL, [&](const std::string& line) {
+        int dpct = 0;
+        int64_t total = 0;
+        if (parse_download_progress(line, dpct, total)) {
+            if (dpct != st_.pct) st_.detail = line;
+            progress(dpct, total * dpct / 100, total);
+        } else if (!line.empty() && line.find('%') == std::string::npos) {
+            st_.detail = line;
+            publish();
+        }
         // Downloads report "... 41% ..."; show each new percent once.
         auto p = line.find('%');
         if (p != std::string::npos && p > 0) {
@@ -78,7 +122,16 @@ int Provisioner::reims(const std::string& args, std::string* out) const {
         }
     });
     if (out) *out = acc;
-    if (rc != 0) say("reims-ctl " + args + " -> exit " + std::to_string(rc));
+    if (rc != 0) {
+        // Its last line says why; a failure right after this one shows it.
+        std::string t = acc;
+        while (!t.empty() && (t.back() == '\n' || t.back() == '\r' || t.back() == ' ')) t.pop_back();
+        reims_err_ = t.substr(t.rfind('\n') == std::string::npos ? 0 : t.rfind('\n') + 1);
+        if (reims_err_.rfind("Error: ", 0) == 0) reims_err_ = reims_err_.substr(7);
+        say("reims-ctl " + args + " -> exit " + std::to_string(rc));
+    } else {
+        reims_err_.clear();
+    }
     return rc;
 }
 
@@ -210,10 +263,13 @@ bool Provisioner::open_recovery_terminal() {
 }
 
 bool Provisioner::step_create() {
+    begin("download");
     if (fs::exists(vm_dir_ + "/vm.toml")) { say("reusing the existing runtime " + vm_); return true; }
     say("Downloading macOS from Apple (about 19.7 GB) and creating the runtime");
+    // A folder of the user's choice (the setup screen, or `lsm setup --vm-dir`).
+    const std::string where = vm_dir_ != default_vm_dir(vm_) ? " --dir \"" + vm_dir_ + "\"" : std::string();
     // The offline installer: setup drives its install script, no network needed in the guest.
-    if (reims("create " + vm_ + " --macos tahoe --offline --memory 6G --cpus 4 --ssh-port " +
+    if (reims("create " + vm_ + where + " --macos tahoe --offline --memory 6G --cpus 4 --ssh-port " +
               std::to_string(ssh_port_) + " --network false") != 0)
         return fail("macOS couldn't be prepared. Check the internet connection and free space, then try again.");
     reims("set " + vm_ + " --env REIMS_VGPU_WINDOW=1");
@@ -221,6 +277,7 @@ bool Provisioner::step_create() {
 }
 
 bool Provisioner::step_boot_recovery() {
+    begin("start-installer");
     say("Starting the macOS installer");
     if (!vm_running() && reims("start " + vm_) != 0) return fail("The macOS installer didn't start.");
     // Recovery's UI, drawn and unchanged for 15 s (the Apple logo and progress bar don't count).
@@ -238,6 +295,7 @@ bool Provisioner::step_boot_recovery() {
 }
 
 bool Provisioner::step_install() {
+    begin("prepare-disk");
     say("Preparing the disk");
     // The system disk: the internal physical disk that holds neither OpenCore nor the installer.
     guest_shell(
@@ -257,6 +315,7 @@ bool Provisioner::step_install() {
     guest_shell(pick_target);
     if (wait_verdict(60) != Verdict::Green) return fail("The prepared disk wasn't available to the installer.");
 
+    begin("copy-installer");
     say("Copying the installer (a few minutes)");
     // Re-runnable: the existing disk is kept, an installer app without startosinstall is
     // installed again, and a SharedSupport.dmg that has to be copied goes to a .part name and is
@@ -275,6 +334,7 @@ bool Provisioner::step_install() {
     if (wait_verdict(1800) != Verdict::Green) return fail("The macOS installer couldn't be copied to the disk.");
 
     // Apple's license was accepted by the user when they ran `lsm setup --accept-license`.
+    begin("install");
     say("Installing macOS (this takes a while; the PC stays usable)");
     guest_shell(pick_target + " && A=$(ls -d \"$V\"/Applications/Install\\ macOS*.app | head -1) && "
                 "\"$A/Contents/Resources/startosinstall\" --agreetolicense --volume \"$V\"");
@@ -285,6 +345,7 @@ bool Provisioner::step_install() {
 bool Provisioner::step_wait_first_boot(bool resumed) {
     // startosinstall restarts several times. Progress is the disk's growth; done is the first
     // boot that stays up with the disk quiet.
+    begin("install");
     uint64_t start = disk_bytes(), last = start;
     int64_t quiet_since = now_ms();
     int last_pct = -1;
@@ -304,6 +365,7 @@ bool Provisioner::step_wait_first_boot(bool resumed) {
         const uint64_t grown = now > start ? now - start : 0;
         int pct = static_cast<int>(std::min(100.0, 100.0 * static_cast<double>(grown) / (14.0 * 1024 * 1024 * 1024)));
         if (pct / 10 != last_pct / 10) { last_pct = pct; say("install progress ~" + std::to_string(pct) + "%"); }
+        progress(pct);
         // Quiet means no real writing: a booted desktop (Spotlight, Photos, logs) keeps adding a
         // cluster or two (64-128 KB) every minute, which would hold off "quiet" forever.
         if ((now > last ? now - last : last - now) > 64ull * 1024 * 1024) { last = now; quiet_since = now_ms(); }
@@ -451,7 +513,14 @@ bool Provisioner::click_blue_button() {
 }
 
 bool Provisioner::step_first_boot_setup() {
+    begin("configure");
     say("Setting up macOS for LSM: account, sign-in and remote access");
+    // Recovery already ran the offline setup on this disk (an earlier run stopped later): only
+    // the first sign-in is left.
+    if (fs::exists(root_ + "/guest-configured") && fs::exists(guest_key())) {
+        say("macOS was already set up for LSM; going straight to the first sign-in");
+        return first_sign_in();
+    }
     if (fs::exists(guest_key())) {
         // An earlier run may have set up the account already; then only the network was missing.
         if (read_file(vm_dir_ + "/vm.toml").find("enabled = false") != std::string::npos) {
@@ -491,7 +560,12 @@ bool Provisioner::step_first_boot_setup() {
     std::error_code ec;
     fs::remove_all(dir, ec);   // holds the password in clear text
     if (!ok) return fail(err);
+    write_file(root_ + "/guest-configured", "ok\n");
+    return first_sign_in();
+}
 
+bool Provisioner::first_sign_in() {
+    begin("sign-in");
     say("Starting macOS for its first sign-in");
     // The install ran without a network card (so it fetched no updates); SSH needs one now.
     reims("set " + vm_ + " --network true");
@@ -505,6 +579,7 @@ bool Provisioner::step_first_boot_setup() {
 }
 
 bool Provisioner::step_finish() {
+    begin("finish");
     say("Finishing up");
     reims("eject " + vm_);
     reims("set " + vm_ + " --network true");
@@ -512,12 +587,26 @@ bool Provisioner::step_finish() {
     reims("set " + vm_ + " --env REIMS_VGPU_WINDOW=0");
     write_file(root_ + "/runtime-ready", vm_ + "\n");
     say("macOS is ready");
+    st_.state = "done";
+    st_.pct = 100;
+    publish();
     return true;
 }
 
 bool Provisioner::run() {
-    if (ready()) { say("macOS is already set up"); return true; }
-    if (access("/dev/kvm", R_OK | W_OK) != 0) return fail("/dev/kvm isn't usable: enable virtualization and join the kvm group.");
+    st_ = SetupStatus{};
+    st_.state = "running";
+    st_.pid = getpid();
+    st_.started_ms = static_cast<int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count());
+    st_.vm_dir = vm_dir_;
+    st_.download_dir = reims_installers_dir();
+    if (ready()) { begin("finish"); say("macOS is already set up"); st_.state = "done"; publish(); return true; }
+    // $LSM_SKIP_KVM_CHECK: tests with a stand-in reims-ctl, on hosts without KVM (CI containers).
+    if (env("SKIP_KVM_CHECK").empty() && access("/dev/kvm", R_OK | W_OK) != 0) return fail("/dev/kvm isn't usable: enable virtualization and join the kvm group.");
+    if (!fs::exists(vm_dir_ + "/vm.toml"))
+        if (std::string why = space_problem(vm_dir_); !why.empty())
+            return fail(why + " Free some space or pick another folder.");
     if (!step_create()) return false;
     // An installed system (an interrupted run after the install) goes straight to account setup.
     // Markers, so a rerun picks up where the last one stopped: install-started once
@@ -539,6 +628,9 @@ bool Provisioner::run() {
 }
 
 bool Provisioner::repair_first_boot() {
+    // A repair redoes the account step in Recovery, whatever an earlier run did.
+    std::error_code ec;
+    fs::remove(root_ + "/guest-configured", ec);
     if (!step_first_boot_setup()) return false;
     if (!ready()) return step_finish();
     return true;
