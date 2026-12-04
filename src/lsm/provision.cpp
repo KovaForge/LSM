@@ -303,9 +303,14 @@ bool Provisioner::step_wait_first_boot(bool resumed) {
             continue;
         }
         uint64_t now = disk_bytes();
-        int pct = static_cast<int>(std::min(100.0, 100.0 * static_cast<double>(now - start) / (14.0 * 1024 * 1024 * 1024)));
+        // The image can shrink (discarded blocks), and du fails to 0: never let that wrap
+        // around into "grew by 16 EiB", which would pass the growth check below at once.
+        const uint64_t grown = now > start ? now - start : 0;
+        int pct = static_cast<int>(std::min(100.0, 100.0 * static_cast<double>(grown) / (14.0 * 1024 * 1024 * 1024)));
         if (pct / 10 != last_pct / 10) { last_pct = pct; say("install progress ~" + std::to_string(pct) + "%"); }
-        if (now != last) { last = now; quiet_since = now_ms(); }
+        // Quiet means no real writing: a booted desktop (Spotlight, Photos, logs) keeps adding a
+        // cluster or two (64-128 KB) every minute, which would hold off "quiet" forever.
+        if ((now > last ? now - last : last - now) > 64ull * 1024 * 1024) { last = now; quiet_since = now_ms(); }
         // A black screen is a restart: startosinstall's "Preparing" ends with one. Before that,
         // the disk goes quiet too (fast hosts finish copying minutes before the restart), so
         // done needs a restart seen, Recovery's Terminal gone, and a lit, quiet screen.
@@ -325,7 +330,7 @@ bool Provisioner::step_wait_first_boot(bool resumed) {
         // A real screen (many colours: Setup Assistant, a login window), not the installer's flat
         // grey or black phases, and not Recovery's Terminal.
         uint64_t sig = 0;
-        if (restarted && now - start >= min_growth && now_ms() - quiet_since > 240000 && lit > 0.05 &&
+        if (restarted && grown >= min_growth && now_ms() - quiet_since > 240000 && lit > 0.05 &&
             ui_signature(sig) && sig != 0 && !terminal_visible())
             return true;
     }

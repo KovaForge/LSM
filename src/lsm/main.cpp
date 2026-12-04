@@ -23,6 +23,7 @@
 #include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <sstream>
 #include <thread>
 
 namespace fs = std::filesystem;
@@ -242,6 +243,13 @@ int cmd_doctor() {
     return all ? 0 : 1;
 }
 
+// A bundle id becomes a file name on the host (icon, launcher), so allow only what bundle ids use.
+bool valid_bundle_id(const std::string& id) {
+    bool ok = !id.empty() && id.size() <= 255 && id[0] != '.';
+    for (char c : id) ok &= std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '-' || c == '_';
+    return ok;
+}
+
 int cmd_install(const std::string& file) {
     if (!fs::exists(file)) { std::cerr << file << ": not found\n"; return 1; }
     if (!ensure_running()) return 1;
@@ -269,7 +277,27 @@ int cmd_install(const std::string& file) {
     std::string out;
     int rc = ex("zsh ~/Library/Caches/LSM/lsm-install.sh ~/Library/Caches/LSM/inbox/" + sh_quote(name) +
                 "; rc=$?; rm -rf ~/Library/Caches/LSM/inbox/" + sh_quote(name) + "; exit $rc", &out, 3600 * 1000);
-    std::cout << out;
+    // Every line was already shown on stderr as it came. stdout gets only the
+    // "APP <id>\t<name>\t<version>\t<path>\t<icon>" lines, and each app's icon (rendered
+    // inside macOS) is copied to the host, where `lsm desktop` looks for it.
+    std::istringstream lines(out);
+    for (std::string l; std::getline(lines, l);) {
+        if (l.rfind("APP ", 0) != 0) continue;
+        std::cout << l << "\n";
+        std::vector<std::string> f;
+        std::istringstream fields(l.substr(4));
+        for (std::string part; std::getline(fields, part, '\t');) f.push_back(part);
+        if (f.size() < 2 || !valid_bundle_id(f[0])) continue;
+        const std::string local = lsm_root() + "/icons/" + f[0] + ".png";
+        std::error_code ec;
+        fs::create_directories(lsm_root() + "/icons", ec);
+        // Build the guest path from the checked id instead of using the path the guest printed.
+        auto a = scp_argv(kSshPort);
+        a.push_back("wsm@127.0.0.1:Library/Caches/LSM/icons/" + f[0] + ".png");
+        a.push_back(local);
+        if (run(a, nullptr, 60000) != 0) log_line("install", "couldn't copy the icon of " + f[0]);
+        log_line("install", "add it to your launcher: lsm desktop " + f[0] + " " + sh_quote(f[1]));
+    }
     return rc;
 }
 
@@ -293,9 +321,7 @@ std::string desktop_exec_arg(const std::string& s) {
 int cmd_desktop(const std::string& bundle, std::string name) {
     if (name.empty()) name = bundle;
     // The bundle id becomes a file name and the name a desktop entry value. Keep both on one line.
-    bool bundle_ok = !bundle.empty() && bundle.size() <= 255 && bundle[0] != '.';
-    for (char c : bundle) bundle_ok &= std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '-' || c == '_';
-    if (!bundle_ok) { std::cerr << "Expected a bundle id such as com.apple.Safari, got: " << bundle << "\n"; return 2; }
+    if (!valid_bundle_id(bundle)) { std::cerr << "Expected a bundle id such as com.apple.Safari, got: " << bundle << "\n"; return 2; }
     for (char c : name)
         if (static_cast<unsigned char>(c) < 0x20 || c == 0x7f) { std::cerr << "The name can't contain control characters.\n"; return 2; }
     const char* xdg = std::getenv("XDG_DATA_HOME");
