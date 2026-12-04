@@ -48,7 +48,18 @@ int main() {
     fs::create_directories(tmp / "other");
     setenv("XDG_DATA_HOME", (tmp / "data").c_str(), 1);
     setenv("XDG_RUNTIME_DIR", (tmp / "run").c_str(), 1);
+    // vm_dir() reads reims-ctl's registry and LSM's config: keep both in tmp too, so a real VM of
+    // the same name is never touched.
+    fs::create_directories(tmp / "config");
+    setenv("XDG_CONFIG_HOME", (tmp / "config").c_str(), 1);
+    setenv("HOME", tmp.c_str(), 1);
+    unsetenv("LSM_ROOT");
+    unsetenv("LSM_VM_DIR");
     const std::string vm = "wsm-default", dir = vm_dir(vm);
+    if (dir.rfind(tmp.string(), 0) != 0) {
+        std::fprintf(stderr, "FAIL: the VM folder %s is outside the test's %s; not touching it\n", dir.c_str(), tmp.c_str());
+        return 1;
+    }
     fs::create_directories(dir);
     const std::string here_in = (tmp / "run" / "lsm" / (vm + "-in.sock")).string();
 
