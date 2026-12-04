@@ -8,9 +8,9 @@
 
 Run Safari, Xcode and the rest of your Mac apps as normal windows on your Linux desktop.
 
-<img src="assets/branding/lsm-platform-badge.svg" alt="Platform: Linux x86-64"> <img src="assets/branding/lsm-runtime-badge.svg" alt="Runtime: macOS Tahoe"> <img src="assets/branding/lsm-status-badge.svg" alt="Status: preview">
+<img src="assets/branding/lsm-platform-badge.svg" alt="Platform: Linux x86-64"> <img src="assets/branding/lsm-runtime-badge.svg" alt="Runtime: macOS Tahoe"> <img src="assets/branding/lsm-status-badge.svg" alt="Status: alpha">
 
-[**Documentation**](https://lsm.readthedocs.io/en/latest/) · [**Install**](https://lsm.readthedocs.io/en/latest/install.html) · [Roadmap](https://lsm.readthedocs.io/en/latest/roadmap.html) · [Status](https://lsm.readthedocs.io/en/latest/status.html) · [Report a bug](https://github.com/janoschbl/LSM/issues)
+[**Documentation**](https://janoschbl.github.io/LSM/) · [**Install**](https://janoschbl.github.io/LSM/install.html) · [Roadmap](https://janoschbl.github.io/LSM/roadmap.html) · [Status](https://janoschbl.github.io/LSM/status.html) · [Report a bug](https://github.com/janoschbl/LSM/issues)
 
 <br>
 
@@ -22,13 +22,16 @@ Run Safari, Xcode and the rest of your Mac apps as normal windows on your Linux 
 
 <br>
 
+> [!WARNING]
+> **LSM is alpha software.** Only Omarchy 4 with Hyprland has been used with real hardware. The Ubuntu, Debian and Fedora packages are built and checked automatically in containers, but nobody has booted macOS with them on those distros yet. Expect bugs, and keep backups.
+
 ## What this is
 
 LSM boots macOS Tahoe in a VM and gives every Mac app its own window on your Linux desktop. There is no second desktop to switch to. Safari sits next to your terminal, and Xcode sits next to your editor.
 
 It is a Linux port of [WSM](https://github.com/mxhm11cr/WSM), the Windows Subsystem for macOS by [mxhm11cr](https://github.com/mxhm11cr). The GPU side comes from [reims-vgpu](https://github.com/steelbrain/reims-vgpu), which maps Metal calls to Vulkan on your host.
 
-This is an early preview and I'm building it in the open. Mac apps need an Intel build.
+This is an alpha and I'm building it in the open. Mac apps need an Intel build.
 
 ## Xcode runs
 
@@ -41,25 +44,40 @@ What I have not tried yet: the iOS Simulator, signing, and debugging on a real d
 | Distro | Status |
 | --- | --- |
 | **Omarchy 4** (Hyprland) | Works. This is what I test on. |
-| Ubuntu and Debian | Planned, next. |
-| Fedora | Planned, next. |
-| Other distros | After the ones above. |
+| Ubuntu 22.04+ and Debian 12+ | Alpha `.deb`. Installs and passes `lsm doctor` checks in CI containers. Not verified on hardware. |
+| Fedora 43+ | Alpha `.rpm`. Same checks as above. Not verified on hardware. |
+| Other x86-64 distros | Alpha AppImage and `.tar.gz`. Not verified on hardware. |
 
 ## Roadmap
 
 Nothing below is promised for a date. This is what I want to build, roughly in order.
 
 - **Tiling by default.** Mac windows currently need a float rule in Hyprland. I want them to behave like any other window in your tiling layout.
-- **Ubuntu, Debian and Fedora**, with packages so you don't have to build from source.
+- **Ubuntu, Debian and Fedora on real hardware.** Alpha packages exist now. Next is booting macOS with them on stock installs.
 - **A custom app launcher and installer**, so you can pick and install Mac apps without the terminal.
 - **Smoother animation and lower input latency.**
 - **Cleaner rendering** when Mac windows overlap, and shared folders between Linux and macOS.
 
-The long version, including ideas I haven't committed to, is on the [roadmap page](https://lsm.readthedocs.io/en/latest/roadmap.html).
+The long version, including ideas I haven't committed to, is on the [roadmap page](https://janoschbl.github.io/LSM/roadmap.html).
 
 ## Install
 
-You need an x86-64 host with kernel 7.2 or newer, a working Vulkan driver, access to `/dev/kvm` and `/dev/udmabuf`, about 70 GB of free disk, and ideally 16 GB of RAM.
+You need an x86-64 host with kernel 7.2 or newer, a working Vulkan driver, access to `/dev/kvm` and `/dev/udmabuf`, about 70 GB of free disk, and ideally 16 GB of RAM. Install [Reims](https://github.com/steelbrain/reims-vgpu#install-reims-ctl) first in every case.
+
+### From a release (alpha)
+
+Every push to `main` publishes a [prerelease](https://github.com/janoschbl/LSM/releases) with these files:
+
+```sh
+sudo apt install ./lsm_<version>_amd64.deb          # Ubuntu 22.04+, Debian 12+
+sudo dnf install ./lsm-<version>.x86_64.rpm         # Fedora 43+
+chmod +x LSM-<version>-x86_64.AppImage              # any distro, including Arch
+./LSM-<version>-x86_64.AppImage doctor
+```
+
+Check the download with `sha256sum -c SHA256SUMS` and `gh attestation verify <file> -R janoschbl/LSM`. Details are in the [install guide](https://janoschbl.github.io/LSM/install.html).
+
+### From source
 
 ```sh
 # build dependencies and the GPU layer (Omarchy)
@@ -94,7 +112,7 @@ lsm desktop com.apple.Safari Safari   # add Safari to your app launcher
 lsm stop                              # shut the VM down
 ```
 
-Floating windows on Hyprland, monitor and keyboard settings, and troubleshooting are in the [documentation](https://lsm.readthedocs.io/en/latest/).
+Floating windows on Hyprland, monitor and keyboard settings, and troubleshooting are in the [documentation](https://janoschbl.github.io/LSM/).
 
 ## Thanks
 

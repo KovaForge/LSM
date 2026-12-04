@@ -1,15 +1,17 @@
 # Status
 
-LSM is a preview. It works on one distro today, and I'm adding the rest in the open. See the [roadmap](roadmap.md) for what comes next.
+LSM is **alpha** software. It works on one distro today, and I'm adding the rest in the open. See the [roadmap](roadmap.md) for what comes next.
 
 ## Supported hosts
 
 | Host | Status |
 | --- | --- |
 | Omarchy 4 (Hyprland) | Works. This is the tested setup. |
-| Ubuntu and Debian | Planned, next. |
-| Fedora | Planned, next. |
-| Other distros | Planned after the ones above. |
+| Ubuntu 22.04+, Debian 12+ | Alpha `.deb`. Install, `lsm doctor` and uninstall pass in CI containers. Not verified on hardware. |
+| Fedora 43+ | Alpha `.rpm`. Same container checks. Not verified on hardware. |
+| Other x86-64 distros | Alpha AppImage and `.tar.gz`. The AppImage starts on Omarchy. Not verified elsewhere. |
+
+"Not verified on hardware" means nobody has booted macOS and opened a Mac app with that package on that distro yet. If you do, please [report how it went](https://github.com/janoschbl/LSM/issues).
 
 ## Apps I have run
 
