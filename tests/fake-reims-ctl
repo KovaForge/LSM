@@ -3,6 +3,7 @@
 #   FAKE_DL_STEP_S   seconds per percent (default 0.05)
 #   FAKE_DL_FAIL_AT  fail the download at this percent (once)
 #   FAKE_START       "fail" (default) or "ok"
+#   FAKE_START_S     seconds start takes (default 0)
 # Every call is appended to $XDG_DATA_HOME/reims-ctl.calls.
 set -u
 # Like reims-ctl (Rust ignores SIGPIPE): a closed output pipe doesn't end it, so only a signal
@@ -37,6 +38,7 @@ create)
     printf '[[vm]]\nname = "%s"\ndir = "%s"\n' "$name" "$dir" >> "$conf/vms.toml"
     echo "created $name in $dir" ;;
 start)
+    sleep "${FAKE_START_S:-0}"
     if [[ ${FAKE_START:-fail} == fail ]]; then echo "Error: QEMU exited: no Vulkan device (fake reims-ctl)" >&2; exit 1; fi ;;
 set|stop|eject) ;;
 *) echo "fake reims-ctl: $cmd not faked" >&2; exit 2 ;;

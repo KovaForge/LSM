@@ -25,9 +25,9 @@ grep -q "create lsm-default --dir $t/my vms/mac " "$XDG_DATA_HOME/reims-ctl.call
 grep -q "30% of 19.7 GB" "$t/out2" && ! grep -q " 0% of 19.7 GB" "$t/out2" || { echo "FAIL: the retry didn't continue the download"; fails=$((fails+1)); }
 
 # 2. A third run reuses the VM (no create) and a second setup is refused while one runs.
-FAKE_DL_STEP_S=0.2 "$lsm" setup --accept-license >"$t/out3" 2>&1 &
+FAKE_START_S=3 "$lsm" setup --accept-license >"$t/out3" 2>&1 &
 p=$!
-for _ in $(seq 50); do grep -q '^state=running' "$LSM_ROOT/setup-status" 2>/dev/null && break; sleep 0.1; done
+for _ in $(seq 50); do grep -q '^step=start-installer' "$LSM_ROOT/setup-status" && grep -q '^state=running' "$LSM_ROOT/setup-status" && break; sleep 0.1; done
 "$lsm" setup --accept-license >"$t/out4" 2>&1 && { echo "FAIL: a second setup ran"; fails=$((fails+1)); }
 grep -q "already running" "$t/out4" || { echo "FAIL: no 'already running'"; cat "$t/out4"; fails=$((fails+1)); }
 wait $p
