@@ -70,6 +70,8 @@ cmake --install build --prefix "$HOME/.local"
 
 Add `~/.local/bin` to your `PATH` if it is not there already.
 
+To run the tests, which need no VM, use `ctest --test-dir build --output-on-failure`. The package builds run them too.
+
 ## Check the host
 
 ```sh
