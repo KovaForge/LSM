@@ -18,6 +18,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -272,25 +273,66 @@ int cmd_install(const std::string& file) {
     return rc;
 }
 
+// Quote one Exec argument per the Desktop Entry spec, then escape it as a string value.
+std::string desktop_exec_arg(const std::string& s) {
+    std::string q = "\"";
+    for (char c : s) {
+        if (c == '"' || c == '`' || c == '$' || c == '\\') q += '\\';
+        q += c;
+    }
+    q += '"';
+    std::string out;
+    for (char c : q) {
+        if (c == '\\') out += "\\\\";
+        else if (c == '%') out += "%%";
+        else out += c;
+    }
+    return out;
+}
+
 int cmd_desktop(const std::string& bundle, std::string name) {
     if (name.empty()) name = bundle;
+    // The bundle id becomes a file name and the name a desktop entry value. Keep both on one line.
+    bool bundle_ok = !bundle.empty() && bundle.size() <= 255 && bundle[0] != '.';
+    for (char c : bundle) bundle_ok &= std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '-' || c == '_';
+    if (!bundle_ok) { std::cerr << "Expected a bundle id such as com.apple.Safari, got: " << bundle << "\n"; return 2; }
+    for (char c : name)
+        if (static_cast<unsigned char>(c) < 0x20 || c == 0x7f) { std::cerr << "The name can't contain control characters.\n"; return 2; }
     const char* xdg = std::getenv("XDG_DATA_HOME");
-    std::string apps = (xdg && *xdg ? std::string(xdg) : std::string(std::getenv("HOME")) + "/.local/share") + "/applications";
+    const char* home = std::getenv("HOME");
+    if (!(xdg && *xdg) && !(home && *home)) { std::cerr << "Set HOME or XDG_DATA_HOME.\n"; return 1; }
+    std::string apps = (xdg && *xdg ? std::string(xdg) : std::string(home) + "/.local/share") + "/applications";
     char exe[4096];
     ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
     if (n <= 0) return 1;
     exe[n] = 0;
+    // Inside an AppImage, /proc/self/exe is in a mount that goes away on exit. Launch the AppImage itself.
+    const char* appimage = std::getenv("APPIMAGE");
+    const bool in_appimage = appimage && *appimage && fs::exists(appimage);
+    const std::string launcher = in_appimage ? std::string(appimage) : std::string(exe);
     // Update existing launchers in place so their pinned desktop IDs still work.
     std::string legacy = apps + "/wsm-" + bundle + ".desktop";
     std::string file = fs::exists(legacy) ? legacy : apps + "/lsm-" + bundle + ".desktop";
     std::string icon = lsm_root() + "/icons/" + bundle + ".png";
     if (!fs::exists(icon)) {
+        const fs::path packaged = fs::path(exe).parent_path() / "../share/icons/hicolor/scalable/apps/lsm-mac.svg";
         const std::string source_icon = LSM_SOURCE_DIR "/assets/branding/lsm-mac.svg";
-        icon = fs::exists(source_icon) ? source_icon : "lsm-mac";
+        std::error_code ec;
+        if (fs::exists(packaged) && in_appimage) {
+            icon = lsm_root() + "/icons/lsm-mac.svg";
+            fs::create_directories(lsm_root() + "/icons", ec);
+            fs::copy_file(packaged, icon, fs::copy_options::overwrite_existing, ec);
+            if (ec) icon = "lsm-mac";
+        } else if (fs::exists(packaged)) {
+            icon = fs::weakly_canonical(packaged, ec).string();
+        } else {
+            icon = fs::exists(source_icon) ? source_icon : "lsm-mac";
+        }
     }
     if (!write_file(file,
-               "[Desktop Entry]\nType=Application\nName=" + name + "\nComment=macOS app (LSM)\nExec=" + std::string(exe) +
-                   " open " + bundle + "\nIcon=" + icon + "\nCategories=Utility;\nStartupWMClass=lsm-mac\n")) {
+               "[Desktop Entry]\nType=Application\nName=" + name + "\nComment=macOS app (LSM)\nExec=" +
+                   desktop_exec_arg(launcher) + " open " + bundle + "\nIcon=" + icon +
+                   "\nCategories=Utility;\nStartupWMClass=lsm-mac\n")) {
         std::cerr << "Couldn't write " << file << "\n";
         return 1;
     }
@@ -300,7 +342,7 @@ int cmd_desktop(const std::string& bundle, std::string name) {
 
 void usage() {
     std::cout <<
-        "lsm — Linux Subsystem for macOS: macOS apps as Linux desktop windows\n\n"
+        "lsm " LSM_VERSION " — Linux Subsystem for macOS: macOS apps as Linux desktop windows (alpha preview)\n\n"
         "  lsm doctor                     check this host and the runtime\n"
         "  lsm setup --accept-license     download macOS from Apple and set it up (unattended, ~1-2 h)\n"
         "  lsm setup --repair             only redo the account/SSH/auto-login step\n"
@@ -309,7 +351,8 @@ void usage() {
         "  lsm install <file>             install a .dmg/.pkg/.zip/.app into the runtime\n"
         "  lsm desktop <bundle> [name]    add a launcher entry for a Mac app\n"
         "  lsm shell [command]            shell (or one command) inside the runtime\n"
-        "  lsm stop                       shut the runtime down\n\n"
+        "  lsm stop                       shut the runtime down\n"
+        "  lsm --version                  print the version\n\n"
         "By using `lsm setup --accept-license` you accept Apple's macOS Software License Agreement\n"
         "(https://www.apple.com/legal/sla/). Run macOS only on hardware its license allows.\n";
 }
@@ -319,6 +362,7 @@ void usage() {
 int main(int argc, char** argv) {
     std::vector<std::string> args(argv + 1, argv + argc);
     if (args.empty() || args[0] == "-h" || args[0] == "--help" || args[0] == "help") { usage(); return args.empty() ? 1 : 0; }
+    if (args[0] == "--version" || args[0] == "version") { std::cout << "lsm " LSM_VERSION "\n"; return 0; }
     const std::string cmd = args[0];
     std::vector<std::string> rest(args.begin() + 1, args.end());
     if (cmd == "doctor") return cmd_doctor();
