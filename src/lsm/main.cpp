@@ -22,6 +22,7 @@
 #include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <sstream>
 #include <thread>
 
 namespace fs = std::filesystem;
@@ -268,7 +269,26 @@ int cmd_install(const std::string& file) {
     std::string out;
     int rc = ex("zsh ~/Library/Caches/LSM/lsm-install.sh ~/Library/Caches/LSM/inbox/" + sh_quote(name) +
                 "; rc=$?; rm -rf ~/Library/Caches/LSM/inbox/" + sh_quote(name) + "; exit $rc", &out, 3600 * 1000);
-    std::cout << out;
+    // Every line was already shown on stderr as it came. stdout gets only the
+    // "APP <id>\t<name>\t<version>\t<path>\t<icon>" lines, and each app's icon (rendered
+    // inside macOS) is copied to the host, where `lsm desktop` looks for it.
+    std::istringstream lines(out);
+    for (std::string l; std::getline(lines, l);) {
+        if (l.rfind("APP ", 0) != 0) continue;
+        std::cout << l << "\n";
+        std::vector<std::string> f;
+        std::istringstream fields(l.substr(4));
+        for (std::string part; std::getline(fields, part, '\t');) f.push_back(part);
+        if (f.size() < 5 || f[0].empty() || f[0].find('/') != std::string::npos || f[0][0] == '.') continue;
+        const std::string local = lsm_root() + "/icons/" + f[0] + ".png";
+        std::error_code ec;
+        fs::create_directories(lsm_root() + "/icons", ec);
+        auto a = scp_argv(kSshPort);
+        a.push_back("wsm@127.0.0.1:" + f[4]);
+        a.push_back(local);
+        if (run(a, nullptr, 60000) != 0) log_line("install", "couldn't copy the icon of " + f[0]);
+        log_line("install", "add it to your launcher: lsm desktop " + f[0] + " " + sh_quote(f[1]));
+    }
     return rc;
 }
 

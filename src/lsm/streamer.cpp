@@ -275,6 +275,16 @@ size_t Streamer::window_count() const {
     return wins_.size();
 }
 
+static std::string json_str(const std::string& s) {
+    std::string o = "\"";
+    for (unsigned char c : s) {
+        if (c == '"' || c == '\\') { o += '\\'; o += static_cast<char>(c); }
+        else if (c < 0x20) { char b[8]; std::snprintf(b, sizeof(b), "\\u%04x", c); o += b; }
+        else o += static_cast<char>(c);
+    }
+    return o + "\"";
+}
+
 std::string Streamer::debug_json() const {
     std::lock_guard<std::mutex> lk(mu_);
     std::ostringstream o;
@@ -283,7 +293,7 @@ std::string Streamer::debug_json() const {
     bool first = true;
     for (auto& [wid, g] : wins_) {
         o << (first ? "" : ",") << "{\"wid\":" << wid << ",\"pid\":" << g.pid << ",\"layer\":" << g.layer
-          << ",\"owner\":\"" << g.owner << "\",\"bundle\":\"" << g.bundle << "\",\"x\":" << g.x << ",\"y\":" << g.y
+          << ",\"owner\":" << json_str(g.owner) << ",\"bundle\":" << json_str(g.bundle) << ",\"x\":" << g.x << ",\"y\":" << g.y
           << ",\"w\":" << g.w << ",\"h\":" << g.h << ",\"parent\":" << g.parent << "}";
         first = false;
     }
