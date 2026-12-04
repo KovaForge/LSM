@@ -12,6 +12,16 @@ lsm setup --accept-license
 
 The run is unattended and takes one to two hours. Start it and do something else.
 
+It needs about 80 GB free: the download is about 19.7 GB, and macOS's disk grows to about 60 GB. Setup checks this before it downloads. `LSM_SKIP_SPACE_CHECK=1` skips the check.
+
+To put macOS somewhere else, for example on a second drive, add `--vm-dir` to the first run:
+
+```sh
+lsm setup --accept-license --vm-dir /mnt/storage/lsm-macos
+```
+
+The folder only counts before macOS exists. After that, setup uses wherever macOS is. The download always goes to `~/.local/share/reims-ctl/installers`, where reims-ctl keeps it for later VMs.
+
 ## From the LSM app
 
 Open **LSM** from your app menu. Until macOS is set up, it shows a setup guide instead of your apps:
@@ -30,7 +40,15 @@ Don't click through Apple's Setup Assistant if the VM window is visible during s
 
 ## If setup stops partway
 
-Run the same command again. It picks up where it left off.
+Run the same command again, or click **Try again** or **Continue setup** in the app. It picks up where it left off:
+
+- A stopped download continues where it stopped.
+- An install that already started waits for it to finish.
+- Once Recovery has set up macOS for LSM, a retry goes straight to the first sign-in.
+
+`Ctrl+C`, or **Stop** in the app, ends setup and its download. A VM that is installing keeps running, and the next run waits for it.
+
+Setup writes its output to the terminal, or to `~/.local/share/lsm/setup.log` when the app started it. Its current step is in `~/.local/share/lsm/setup-status`. Only one setup runs at a time.
 
 If macOS is installed but the automatic sign-in or SSH access is broken, redo only that step:
 

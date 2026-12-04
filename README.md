@@ -99,13 +99,15 @@ cmake --install build --prefix "$HOME/.local"
 lsm doctor
 ```
 
-Then download and install macOS. Read [Apple's license](https://www.apple.com/legal/sla/) first, because this command accepts it for you:
+Then download and install macOS. The easiest way is the **LSM** app from your app menu (`lsm-launcher`): until macOS is set up, it walks you through the setup and shows the download and every step. See [Set up macOS](docs/setup.md#from-the-lsm-app).
+
+From a terminal instead, read [Apple's license](https://www.apple.com/legal/sla/) first, because this command accepts it for you:
 
 ```sh
 lsm setup --accept-license
 ```
 
-That takes one to two hours, so start it and go do something else. If it gets interrupted, run the same command again.
+That takes one to two hours, so start it and go do something else. If it gets interrupted, run the same command again. It needs about 80 GB free: 19.7 GB for the download and up to 60 GB for macOS's disk.
 
 ## Use it
 

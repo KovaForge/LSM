@@ -7,6 +7,10 @@ lsm-launcher                 # or LSM from the app menu, or the AppImage with no
 lsm-launcher ~/Downloads/App.dmg
 ```
 
+## Before macOS is set up
+
+Until macOS is set up, the app shows a setup guide instead of your apps. It checks this PC, lets you pick the folder for macOS, takes Apple's license, and then shows the download and each step. You can close the window while it runs. See [Set up macOS](setup.md#from-the-lsm-app).
+
 ## What it does
 
 - **Lists your Mac apps** with their real icons: the ones you installed, and the ones built into macOS. LSM keeps the list in `~/.local/share/lsm/apps.tsv`, so it shows them while macOS is off. When macOS starts, the app asks it for the current list.
