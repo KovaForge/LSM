@@ -32,7 +32,7 @@ The app menu entry is the same everywhere. The rest follows what your desktop ca
 
 | Desktop | App menu shows up in | Also | Opening at login |
 | --- | --- | --- | --- |
-| Omarchy | Walker (Super+Space) | Shortcuts in `~/.config/hypr/lsm.lua`, listed in Omarchy's keybindings menu | XDG autostart (uwsm runs it) |
+| Omarchy | The Apps menu (Super+Alt+Space on Omarchy 4) | Shortcuts in `~/.config/hypr/lsm.lua`, listed in Omarchy's keybindings menu | XDG autostart (uwsm runs it) |
 | Hyprland, other distros | Your launcher (wofi, fuzzel, rofi, …) | Shortcuts in `~/.config/hypr/lsm.lua` or `lsm.conf` | XDG autostart under uwsm, else an `exec-once` hook in LSM's Hyprland file |
 | GNOME (Ubuntu, Fedora Workstation, Debian) | Activities | Pin to the dash, or Ubuntu Dock on Ubuntu. Desktop icons on Ubuntu, which ships the desktop icons extension. | XDG autostart |
 | KDE Plasma (Kubuntu, Fedora KDE) | The application launcher (LSM runs `kbuildsycoca6`) | Desktop icons | XDG autostart |

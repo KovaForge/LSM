@@ -269,6 +269,34 @@ bool write_autostart(const HostDesktop& d, std::string& err) {
     return write_hypr(d, err);
 }
 
+// The keys bound to the app launcher, by the binding's description (Omarchy 4: "Apps menu" on
+// Super+Alt+Space; older Omarchy: "Launch apps" on Super+Space).
+std::string hypr_launcher_keys() {
+    std::string out;
+    if (!std::getenv("HYPRLAND_INSTANCE_SIGNATURE") || !on_path("hyprctl") || run({"hyprctl", "binds", "-j"}, &out, 5000) != 0) return {};
+    static const std::regex obj("\\{[^{}]*\\}"), mm("\"modmask\":\\s*(\\d+)"), k("\"key\":\\s*\"([^\"]+)\""),
+        desc("\"description\":\\s*\"([^\"]*)\"");
+    for (auto it = std::sregex_iterator(out.begin(), out.end(), obj); it != std::sregex_iterator(); ++it) {
+        std::string b = it->str();
+        std::smatch m;
+        if (!std::regex_search(b, m, desc)) continue;
+        std::string dsc = lower(m[1]);
+        if (dsc != "apps menu" && dsc != "launch apps" && dsc != "app launcher" && dsc != "application launcher") continue;
+        if (!std::regex_search(b, m, mm)) continue;
+        int mask = std::stoi(m[1]);
+        if (!std::regex_search(b, m, k)) continue;
+        std::string key = m[1], keys;
+        if (mask & 64) keys += "Super+";
+        if (mask & 4) keys += "Ctrl+";
+        if (mask & 8) keys += "Alt+";
+        if (mask & 1) keys += "Shift+";
+        key = lower(key);
+        if (!key.empty()) key[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(key[0])));
+        return keys + key;
+    }
+    return {};
+}
+
 } // namespace
 
 std::string lsm_command() {
@@ -293,7 +321,9 @@ std::string HostDesktop::kind_name() const {
 
 std::string HostDesktop::menu_name() const {
     switch (kind) {
-        case DesktopKind::Omarchy: return "the app launcher (Super+Space)";
+        case DesktopKind::Omarchy:
+        case DesktopKind::Hyprland:
+            return launcher_keys.empty() ? "your app launcher" : "the app launcher (" + launcher_keys + ")";
         case DesktopKind::Gnome: return "Activities";
         case DesktopKind::Kde: return "the application launcher";
         case DesktopKind::Xfce: case DesktopKind::Cinnamon: case DesktopKind::Mate: return "the Applications menu";
@@ -345,6 +375,7 @@ HostDesktop detect_desktop() {
                           run({"systemctl", "--user", "is-active", "xdg-desktop-autostart.target"}, &active, 5000) == 0 &&
                           active.rfind("active", 0) == 0;
         d.can_shortcut = on_path("hyprctl") || fs::exists(hypr_dir);
+        d.launcher_keys = hypr_launcher_keys();
     }
     if (d.kind == DesktopKind::Gnome && on_path("gsettings")) {
         std::string out;

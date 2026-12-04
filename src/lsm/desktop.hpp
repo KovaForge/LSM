@@ -27,6 +27,7 @@ struct HostDesktop {
     std::string apps_dir;        // where menu entries go
     std::string desktop_dir;     // the desktop folder (XDG_DESKTOP_DIR)
     std::string hypr_file;       // the Hyprland file LSM manages (lsm.lua or lsm.conf)
+    std::string launcher_keys;   // Hyprland: the keys bound to the app launcher ("Super+Alt+Space")
 
     std::string kind_name() const;     // "Omarchy", "GNOME", …
     std::string menu_name() const;     // what users call the app menu here ("Walker", "Activities", …)

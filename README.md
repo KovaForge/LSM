@@ -41,7 +41,7 @@ What I have not tried yet: the iOS Simulator, signing, and debugging on a real d
 
 ## The LSM app
 
-Open **LSM** from your app menu (or run `lsm-launcher`). It lists every Mac app with its icon, opens them, and installs `.dmg`, `.pkg` and `.zip` files you pick or drop on it. Right-click an app to put it in your app menu, pin it to GNOME's dash, put it on the desktop, open it at login, or give it a Hyprland shortcut. LSM picks what fits your desktop. On Omarchy, Xcode then opens from Walker like any other program. Details are in the [LSM app guide](https://janoschbl.github.io/LSM/launcher.html).
+Open **LSM** from your app menu (or run `lsm-launcher`). It lists every Mac app with its icon, opens them, and installs `.dmg`, `.pkg` and `.zip` files you pick or drop on it. Right-click an app to put it in your app menu, pin it to GNOME's dash, put it on the desktop, open it at login, or give it a Hyprland shortcut. LSM picks what fits your desktop. On Omarchy, Xcode then opens from the Apps menu (Super+Alt+Space) like any other program. Details are in the [LSM app guide](https://janoschbl.github.io/LSM/launcher.html).
 
 ## Works today
 
