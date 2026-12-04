@@ -1,10 +1,15 @@
 #include "sdl_presenter.hpp"
 #include "util.hpp"
 
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include <csignal>
 #include <cstdlib>
+#include <cstring>
+#include <regex>
+#include <set>
 #include <thread>
 
 namespace lsm::lnx {
@@ -12,7 +17,12 @@ namespace lsm::lnx {
 namespace {
 volatile std::sig_atomic_t g_stop = 0;
 void on_signal(int) { g_stop = 1; }
+// Tiling mode: windows smaller than this (runtime points) start floating.
+constexpr int kTileMinW = 480, kTileMinH = 320;
 }
+
+static void hypr_dispatch(const std::string& addr, const std::string& what);
+static std::string hypr_resize(int w, int h);
 
 const char* scancode_to_qcode(SDL_Scancode sc) {
     if (sc >= SDL_SCANCODE_A && sc <= SDL_SCANCODE_Z) {
@@ -92,6 +102,13 @@ const char* scancode_to_qcode(SDL_Scancode sc) {
 SdlPresenter::SdlPresenter() = default;
 
 SdlPresenter::~SdlPresenter() {
+    {
+        std::lock_guard<std::mutex> lk(tile_mu_);
+        tile_stop_ = true;
+    }
+    tile_cv_.notify_all();
+    if (int fd = events_fd_.exchange(-1); fd >= 0) { shutdown(fd, SHUT_RDWR); close(fd); }
+    for (auto* t : {&tile_t_, &events_t_}) if (t->joinable()) t->join();
     for (auto& [wid, h] : wins_) {
         if (h.tex) SDL_DestroyTexture(h.tex);
         if (h.ren) SDL_DestroyRenderer(h.ren);
@@ -102,7 +119,8 @@ SdlPresenter::~SdlPresenter() {
 
 bool SdlPresenter::init(std::string& err) {
     // One app id for every window, so compositor rules (float, no border) can match them.
-    SDL_SetHint(SDL_HINT_APP_ID, "lsm-mac");
+    // Tiling mode has its own, so the documented float rule for lsm-mac doesn't catch it.
+    SDL_SetHint(SDL_HINT_APP_ID, tiling_ ? "lsm-mac-tiled" : "lsm-mac");
     SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "wayland,x11");
     SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, "1");
     SDL_SetHint(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE, "0");
@@ -110,6 +128,14 @@ bool SdlPresenter::init(std::string& err) {
     wake_event_ = SDL_RegisterEvents(1);
     std::signal(SIGINT, on_signal);
     std::signal(SIGTERM, on_signal);
+    if (tiling_ && std::getenv("HYPRLAND_INSTANCE_SIGNATURE")) {
+        tile_rules();
+        events_t_ = std::thread(&SdlPresenter::hypr_events, this);
+        tile_t_ = std::thread(&SdlPresenter::tile_sync, this);
+    } else if (tiling_) {
+        log_line("tile", "window-mode = tiled needs Hyprland; windows float");
+        tiling_ = false;
+    }
     return true;
 }
 
@@ -134,6 +160,7 @@ void SdlPresenter::present(uint32_t wid, int w, int h, std::vector<uint8_t>&& px
     Op o; o.kind = Op::Present; o.wid = wid; o.w = w; o.h = h; o.px = std::move(px); push(std::move(o));
 }
 void SdlPresenter::guest_clipboard(const std::string& text) { Op o; o.kind = Op::Clip; o.text = text; push(std::move(o)); }
+void SdlPresenter::arranged(uint32_t wid, bool fits) { Op o; o.kind = Op::Fit; o.wid = wid; o.w = fits; push(std::move(o)); }
 
 void SdlPresenter::quit() { quit_ = true; SDL_Event e{}; e.type = wake_event_; SDL_PushEvent(&e); }
 
@@ -147,6 +174,32 @@ void SdlPresenter::apply(Op& op) {
                 it->second.hypr_addr = op.text;
                 it->second.addr_pending = false;
                 SDL_SetWindowTitle(it->second.win, (it->second.g.owner.empty() ? "macOS" : it->second.g.owner).c_str());
+                if (tiling_ && !op.text.empty()) {
+                    {
+                        std::lock_guard<std::mutex> lk(tile_mu_);
+                        tiled_addrs_[op.text] = {op.wid, it->second.scale};
+                    }
+                    kick_sync();
+                }
+            }
+            break;
+        case Op::Fit:
+            // macOS kept its own size (Calculator, Settings, a minimum larger than the tile): float it.
+            if (auto it = wins_.find(op.wid); it != wins_.end() && it->second.tiled && !op.w && !it->second.no_fit) {
+                it->second.no_fit = true;
+                float_window(it->second);
+            }
+            break;
+        case Op::Floating:
+            // Hyprland's own state wins: the user can float (Super+T) or tile any window.
+            if (auto it = wins_.find(op.wid); it != wins_.end() && it->second.tiled == static_cast<bool>(op.w)) {
+                HostWin& hw = it->second;
+                hw.tiled = !op.w;
+                if (!hw.tiled && hw.tw && hw.th) {
+                    std::string addr = hw.hypr_addr;
+                    int w = hw.tw, h = hw.th;
+                    std::thread([addr, w, h] { hypr_dispatch(addr, hypr_resize(w, h)); }).detach();
+                }
             }
             break;
         case Op::Clip:
@@ -174,7 +227,8 @@ void SdlPresenter::do_upsert(const GuestWindow& g, double scale) {
     if (it != wins_.end()) {
         HostWin& hw = it->second;
         hw.g = g;
-        resize(hw, w, h);
+        hw.scale = scale;
+        if (!hw.tiled) resize(hw, w, h);
         if (hw.popup) {
             const GuestWindow& p = wins_[hw.parent].g;
             SDL_SetWindowPosition(hw.win, static_cast<int>((g.x - p.x) * scale), static_cast<int>((g.y - p.y) * scale));
@@ -183,7 +237,14 @@ void SdlPresenter::do_upsert(const GuestWindow& g, double scale) {
     }
     HostWin hw;
     hw.g = g;
+    hw.scale = scale;
     std::string title = g.owner.empty() ? "macOS" : g.owner;
+    if (tiling_ && !want_popup) {
+        // Hyprland's rules see the first title only: small windows (Calculator, About boxes,
+        // alerts) start floating; the rest tile. The title doubles as the address lookup token.
+        hw.tiled = g.w >= kTileMinW && g.h >= kTileMinH;
+        title = std::string(hw.tiled ? "lsm-tile-" : "lsm-float-") + std::to_string(g.wid) + "-" + std::to_string(getpid());
+    }
     if (want_popup) {
         const GuestWindow& p = wins_[g.parent].g;
         hw.popup = true;
@@ -212,6 +273,10 @@ void SdlPresenter::do_destroy(uint32_t wid) {
     for (uint32_t k : kids) do_destroy(k);
     it = wins_.find(wid);
     HostWin& h = it->second;
+    if (tiling_ && !h.hypr_addr.empty()) {
+        std::lock_guard<std::mutex> lk(tile_mu_);
+        tiled_addrs_.erase(h.hypr_addr);
+    }
     by_sdl_.erase(SDL_GetWindowID(h.win));
     if (h.tex) SDL_DestroyTexture(h.tex);
     if (h.ren) SDL_DestroyRenderer(h.ren);
@@ -231,21 +296,30 @@ void SdlPresenter::do_present(uint32_t wid, int w, int h, const std::vector<uint
         if (!hw.tex) return;
         SDL_SetTextureBlendMode(hw.tex, SDL_BLENDMODE_NONE);   // already premultiplied
         hw.tw = w; hw.th = h;
-        resize(hw, w, h);
+        if (!hw.tiled) resize(hw, w, h);
     }
     SDL_UpdateTexture(hw.tex, nullptr, px.data(), w * 4);
-    SDL_SetRenderDrawColor(hw.ren, 0, 0, 0, 0);
-    SDL_RenderClear(hw.ren);
-    // 1:1, never stretched: input maps window pixels straight to the runtime's.
-    SDL_FRect dst{0, 0, static_cast<float>(w), static_cast<float>(h)};
-    SDL_RenderTexture(hw.ren, hw.tex, nullptr, &dst);
-    SDL_RenderPresent(hw.ren);
+    redraw(hw);
     if (!hw.shown) {
         // Shown on its first frame, so nothing appears empty.
         SDL_ShowWindow(hw.win);
         hw.shown = true;
-        if (!hw.popup) { SDL_RaiseWindow(hw.win); place(hw); }
+        if (!hw.popup) {
+            SDL_RaiseWindow(hw.win);
+            if (hw.tiled) find_addr(hw, false);
+            else place(hw);
+        }
     }
+}
+
+void SdlPresenter::redraw(HostWin& hw) {
+    if (!hw.tex) return;
+    SDL_SetRenderDrawColor(hw.ren, 0, 0, 0, 0);
+    SDL_RenderClear(hw.ren);
+    // 1:1, never stretched: input maps window pixels straight to the runtime's.
+    SDL_FRect dst{0, 0, static_cast<float>(hw.tw), static_cast<float>(hw.th)};
+    SDL_RenderTexture(hw.ren, hw.tex, nullptr, &dst);
+    SDL_RenderPresent(hw.ren);
 }
 
 // Hyprland ignores a client's own resize of a floating window and has no client-side placement,
@@ -290,11 +364,25 @@ void SdlPresenter::place(HostWin& hw) {
         }).detach();
         return;
     }
+    find_addr(hw, true);
+}
+
+// The window's Hyprland address, found by a unique title (the lookup runs off the main thread,
+// which has to keep handling Wayland events for the window to map at all). Floating windows
+// are then sized and placed like their macOS window.
+void SdlPresenter::find_addr(HostWin& hw, bool then_place) {
+    if (hw.addr_pending || !hw.hypr_addr.empty() || !std::getenv("HYPRLAND_INSTANCE_SIGNATURE")) return;
+    int w = hw.tw, h = hw.th, x = 0, y = 0;
+    const bool move = then_place && area_.ok;
+    if (move) target_pos(area_, hw.g, w, h, x, y);
     hw.addr_pending = true;
     const uint32_t wid = hw.g.wid;
-    const std::string token = "lsm-window-" + std::to_string(wid) + "-" + std::to_string(getpid());
-    SDL_SetWindowTitle(hw.win, token.c_str());
-    std::thread([this, wid, token, move, x, y, w, h] {
+    std::string token = SDL_GetWindowTitle(hw.win);
+    if (token.rfind("lsm-", 0) != 0) {
+        token = "lsm-window-" + std::to_string(wid) + "-" + std::to_string(getpid());
+        SDL_SetWindowTitle(hw.win, token.c_str());
+    }
+    std::thread([this, wid, token, then_place, move, x, y, w, h] {
         std::string addr;
         for (int i = 0; i < 60 && addr.empty(); ++i) {
             std::string out;
@@ -305,11 +393,11 @@ void SdlPresenter::place(HostWin& hw) {
             }
             if (addr.empty()) sleep_ms(50);
         }
-        if (!addr.empty()) {
+        if (addr.empty()) {
+            log_line("sdl", "Hyprland didn't list window " + std::to_string(wid) + "; it stays where Hyprland put it");
+        } else if (then_place) {
             hypr_dispatch(addr, hypr_resize(w, h));
             if (move) hypr_dispatch(addr, hypr_move(x, y));
-        } else {
-            log_line("sdl", "Hyprland didn't list window " + std::to_string(wid) + "; it stays where Hyprland put it");
         }
         Op o;
         o.kind = Op::Addr;
@@ -327,6 +415,182 @@ void SdlPresenter::resize(HostWin& hw, int w, int h) {
     if (hw.popup || hw.hypr_addr.empty()) return;
     std::string addr = hw.hypr_addr;
     std::thread([addr, w, h] { hypr_dispatch(addr, hypr_resize(w, h)); }).detach();
+}
+
+// Tiling mode. Hyprland lays the windows out; LSM reads the layout (on Hyprland's events and on
+// SDL resizes) and gives each macOS window its tile's frame, at the same spot on macOS's screen,
+// so windows shown side by side here don't overlap in the runtime and their crops stay clean.
+
+// Rules of LSM's own, added at runtime (and again after a config reload), so tiling needs no
+// edits to hyprland.lua. Patterns must match the whole class or title.
+void SdlPresenter::tile_rules() {
+    run({"hyprctl", "eval",
+         "hl.window_rule({ match = { class = \"lsm-mac-tiled\" }, tag = \"-default-opacity\", opacity = \"1 1\" })\n"
+         "hl.window_rule({ match = { class = \"lsm-mac-tiled\", initial_title = \"lsm-float-.*\" }, "
+         "float = true, border_size = 0, rounding = 0 })"},
+        nullptr, 5000);
+}
+
+void SdlPresenter::kick_sync() {
+    {
+        std::lock_guard<std::mutex> lk(tile_mu_);
+        tile_kick_ = true;
+    }
+    tile_cv_.notify_one();
+}
+
+void SdlPresenter::float_window(HostWin& hw) {
+    hw.tiled = false;
+    if (hw.hypr_addr.empty()) return;
+    SDL_SetWindowSize(hw.win, hw.tw, hw.th);
+    std::string addr = hw.hypr_addr;
+    int w = hw.tw, h = hw.th;
+    std::thread([addr, w, h] {
+        run({"hyprctl", "dispatch", "hl.dsp.window.float({ action = \"enable\", window = \"address:" + addr + "\" })"}, nullptr, 5000);
+        hypr_dispatch(addr, hypr_resize(w, h));
+        run({"hyprctl", "dispatch", "hl.dsp.window.center({ window = \"address:" + addr + "\" })"}, nullptr, 5000);
+    }).detach();
+}
+
+// Hyprland's event socket: any layout change (a window opened, closed, moved, floated, a
+// workspace switched) triggers a sync.
+void SdlPresenter::hypr_events() {
+    const char* rt = std::getenv("XDG_RUNTIME_DIR");
+    const char* sig = std::getenv("HYPRLAND_INSTANCE_SIGNATURE");
+    if (!rt || !sig) return;
+    const std::string path = std::string(rt) + "/hypr/" + sig + "/.socket2.sock";
+    static const char* kEvents[] = {"openwindow>>", "closewindow>>", "movewindow", "changefloatingmode>>",
+                                    "workspace>>", "workspacev2>>", "focusedmon>>", "fullscreen>>",
+                                    "moveworkspace", "monitoradded", "monitorremoved", "activewindowv2>>",
+                                    "togglegroup>>", "moveintogroup>>", "moveoutofgroup>>", "configreloaded"};
+    for (;;) {
+        {
+            std::lock_guard<std::mutex> lk(tile_mu_);
+            if (tile_stop_) return;
+        }
+        int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        sockaddr_un a{};
+        a.sun_family = AF_UNIX;
+        std::strncpy(a.sun_path, path.c_str(), sizeof(a.sun_path) - 1);
+        if (fd < 0 || connect(fd, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0) {
+            if (fd >= 0) close(fd);
+            sleep_ms(1000);
+            continue;
+        }
+        events_fd_.store(fd);
+        std::string buf;
+        char chunk[4096];
+        ssize_t n;
+        while ((n = read(fd, chunk, sizeof(chunk))) > 0) {
+            buf.append(chunk, static_cast<size_t>(n));
+            bool kick = false;
+            for (size_t nl; (nl = buf.find('\n')) != std::string::npos; buf.erase(0, nl + 1)) {
+                const std::string line = buf.substr(0, nl);
+                if (line.rfind("configreloaded", 0) == 0) tile_rules();
+                for (const char* e : kEvents) kick |= line.rfind(e, 0) == 0;
+            }
+            if (kick) kick_sync();
+        }
+        if (int old = events_fd_.exchange(-1); old >= 0) close(old);
+    }
+}
+
+namespace {
+// hyprctl's JSON: one top-level object per entry. Nested objects end in "},\n", entries in "\n},{".
+std::vector<std::string> json_entries(const std::string& out) {
+    std::vector<std::string> v;
+    for (size_t pos = 0;;) {
+        size_t next = out.find("\n},{", pos);
+        v.push_back(out.substr(pos, next == std::string::npos ? std::string::npos : next - pos));
+        if (next == std::string::npos) break;
+        pos = next + 4;
+    }
+    return v;
+}
+bool json_pair(const std::string& o, const char* key, int& a, int& b) {
+    std::smatch m;
+    if (!std::regex_search(o, m, std::regex(std::string("\"") + key + "\": \\[(-?\\d+), ?(-?\\d+)"))) return false;
+    a = std::stoi(m[1]); b = std::stoi(m[2]);
+    return true;
+}
+bool json_int(const std::string& o, const char* key, int& v) {
+    std::smatch m;
+    if (!std::regex_search(o, m, std::regex(std::string("\"") + key + "\": (-?\\d+)"))) return false;
+    v = std::stoi(m[1]);
+    return true;
+}
+std::string json_str(const std::string& o, const char* key) {
+    std::smatch m;
+    return std::regex_search(o, m, std::regex(std::string("\"") + key + "\": \"([^\"]*)\"")) ? std::string(m[1]) : std::string();
+}
+}
+
+void SdlPresenter::tile_sync() {
+    for (;;) {
+        {
+            std::unique_lock<std::mutex> lk(tile_mu_);
+            // Events, or every 2 s for what has none (dragging a split between two windows).
+            tile_cv_.wait_for(lk, std::chrono::seconds(2), [&] { return tile_kick_ || tile_stop_; });
+            if (tile_stop_) return;
+        }
+        sleep_ms(60);   // a burst of events, one sync
+        std::map<std::string, std::pair<uint32_t, double>> ours;
+        {
+            std::lock_guard<std::mutex> lk(tile_mu_);
+            tile_kick_ = false;
+            ours = tiled_addrs_;
+        }
+        if (ours.empty()) continue;
+        std::string cl, mo;
+        if (run({"hyprctl", "clients", "-j"}, &cl, 3000) != 0 || run({"hyprctl", "monitors", "-j"}, &mo, 3000) != 0) continue;
+        // Each monitor's usable area starts where macOS's screen does (below its menu bar).
+        // Hyprland's "visible" is true for windows on hidden workspaces too: what's on screen is
+        // each monitor's active (and special) workspace.
+        std::map<int, std::pair<int, int>> origin;
+        std::set<int> shown_ws;
+        const std::regex active_ws("\"(?:activeWorkspace|specialWorkspace)\": \\{\\s*\"id\": (-?\\d+)");
+        for (const std::string& m : json_entries(mo)) {
+            for (auto r = std::sregex_iterator(m.begin(), m.end(), active_ws); r != std::sregex_iterator(); ++r)
+                if (int id = std::stoi((*r)[1]); id != 0) shown_ws.insert(id);
+            int id = 0, x = 0, y = 0;
+            if (!json_int(m, "id", id) || !json_int(m, "x", x) || !json_int(m, "y", y)) continue;
+            std::smatch r;
+            if (std::regex_search(m, r, std::regex("\"reserved\": \\[(\\d+), (\\d+)"))) {
+                x += std::stoi(r[1]);
+                y += std::stoi(r[2]);
+            }
+            origin[id] = {x, y};
+        }
+        struct Tile { uint32_t wid; int x, y, w, h; };
+        std::vector<Tile> tiles;
+        std::set<uint32_t> hidden, tiled, floats;
+        for (const std::string& c : json_entries(cl)) {
+            auto it = ours.find(json_str(c, "address"));
+            if (it == ours.end()) continue;
+            const uint32_t wid = it->second.first;
+            const double sc = it->second.second > 0 ? it->second.second : 1;
+            const bool floating = c.find("\"floating\": true") != std::string::npos;
+            Op o;
+            o.kind = Op::Floating;
+            o.wid = wid;
+            o.w = floating;
+            push(std::move(o));
+            // Windows on hidden workspaces keep their last frame; the ones on screen get theirs.
+            int ws = 0, x, y, w, h, mon = 0;
+            if (!json_int(c, "id", ws) || !shown_ws.contains(ws)) { hidden.insert(wid); continue; }
+            if (floating) { floats.insert(wid); continue; }
+            tiled.insert(wid);
+            if (!json_pair(c, "at", x, y) || !json_pair(c, "size", w, h) || !json_int(c, "monitor", mon) ||
+                !origin.contains(mon))
+                continue;
+            const auto [ox, oy] = origin[mon];
+            tiles.push_back({wid, static_cast<int>((x - ox) / sc), static_cast<int>((y - oy) / sc) + kMenuBarPt,
+                             static_cast<int>(w / sc), static_cast<int>(h / sc)});
+        }
+        streamer_->set_layout(std::move(hidden), std::move(tiled));
+        for (const Tile& t : tiles) streamer_->arrange(t.wid, t.x, t.y, t.w, t.h);
+        for (uint32_t wid : floats) streamer_->arrange_float(wid);
+    }
 }
 
 uint32_t SdlPresenter::wid_of(SDL_WindowID id) const {
@@ -370,6 +634,14 @@ void SdlPresenter::handle(const SDL_Event& e) {
             if (const char* q = scancode_to_qcode(e.key.scancode)) streamer_->key(q, e.type == SDL_EVENT_KEY_DOWN);
             break;
         }
+        case SDL_EVENT_WINDOW_RESIZED:
+        case SDL_EVENT_WINDOW_EXPOSED:
+            // Wayland maps a window only once a buffer answers the compositor's configure: draw the
+            // last frame again rather than wait for macOS to change something (an idle window
+            // would otherwise never appear).
+            if (auto it = wins_.find(wid_of(e.window.windowID)); it != wins_.end() && it->second.shown) redraw(it->second);
+            if (tiling_ && e.type == SDL_EVENT_WINDOW_RESIZED) kick_sync();
+            break;
         case SDL_EVENT_WINDOW_FOCUS_GAINED: {
             uint32_t wid = wid_of(e.window.windowID);
             if (wid) streamer_->focus(wid);

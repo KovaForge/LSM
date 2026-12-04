@@ -20,6 +20,12 @@ std::string sh_quote(const std::string& s);
 std::string lsm_root();
 // $LSM_<name>, else the older $WSM_<name>; empty when neither is set.
 std::string env(const char* name);
+// Settings: $LSM_<KEY> (dashes as underscores), else "key = value" in config_path().
+std::string config_path();    // $XDG_CONFIG_HOME/lsm/config (~/.config/lsm/config)
+std::string setting(const std::string& key);
+bool set_setting(const std::string& key, const std::string& value);   // empty value: remove
+// Experimental: window-mode = tiled hands window sizes to the compositor (Hyprland tiling).
+bool tiling_enabled();
 // reims-ctl's binary: $REIMS_CTL, else ~/.cargo/bin/reims-ctl, else reims-ctl on PATH.
 std::string reims_ctl_bin();
 // The runtime's VM folder: ~/.local/share/reims-ctl/vms/<vm>.
