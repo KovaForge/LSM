@@ -602,7 +602,8 @@ bool Provisioner::run() {
     st_.vm_dir = vm_dir_;
     st_.download_dir = reims_installers_dir();
     if (ready()) { begin("finish"); say("macOS is already set up"); st_.state = "done"; publish(); return true; }
-    if (access("/dev/kvm", R_OK | W_OK) != 0) return fail("/dev/kvm isn't usable: enable virtualization and join the kvm group.");
+    // $LSM_SKIP_KVM_CHECK: tests with a stand-in reims-ctl, on hosts without KVM (CI containers).
+    if (env("SKIP_KVM_CHECK").empty() && access("/dev/kvm", R_OK | W_OK) != 0) return fail("/dev/kvm isn't usable: enable virtualization and join the kvm group.");
     if (!fs::exists(vm_dir_ + "/vm.toml"))
         if (std::string why = space_problem(vm_dir_); !why.empty())
             return fail(why + " Free some space or pick another folder.");

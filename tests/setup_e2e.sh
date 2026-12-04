@@ -4,7 +4,7 @@
 set -u
 lsm=$1 fake=$2
 t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
-export LSM_ROOT=$t/root XDG_DATA_HOME=$t/data XDG_CONFIG_HOME=$t/config REIMS_CTL=$fake LSM_SKIP_SPACE_CHECK=1 FAKE_DL_STEP_S=0.01
+export LSM_ROOT=$t/root XDG_DATA_HOME=$t/data XDG_CONFIG_HOME=$t/config REIMS_CTL=$fake LSM_SKIP_SPACE_CHECK=1 LSM_SKIP_KVM_CHECK=1 FAKE_DL_STEP_S=0.01
 fails=0
 want() { grep -qx -- "$2" "$1" || { echo "FAIL: $1 has no line '$2'"; sed 's/^/  /' "$1"; fails=$((fails+1)); }; }
 
