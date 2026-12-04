@@ -502,6 +502,9 @@ int main(int argc, char** argv) {
     if (args[0] == "--version" || args[0] == "version") { std::cout << "lsm " LSM_VERSION "\n"; return 0; }
     const std::string cmd = args[0];
     std::vector<std::string> rest(args.begin() + 1, args.end());
+    // These take no arguments: `lsm stop --help` must not shut macOS down.
+    for (const char* bare : {"doctor", "status", "stop", "integration"})
+        if (cmd == bare && !rest.empty()) { usage(); return 2; }
     if (cmd == "doctor") return cmd_doctor();
     if (cmd == "setup") {
         Provisioner p(kVm, kSshPort);
