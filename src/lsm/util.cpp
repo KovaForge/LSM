@@ -163,7 +163,9 @@ std::string default_vm() {
 std::string runtime_dir() {
     // Short, per-login and on tmpfs: unix socket paths top out near 108 bytes, and frame dumps
     // are written many times a second.
-    std::string base = env("XDG_RUNTIME_DIR");
+    // getenv, not env(): env() reads $LSM_<name>.
+    const char* xdg = std::getenv("XDG_RUNTIME_DIR");
+    std::string base = xdg ? xdg : "";
     if (base.empty()) base = "/tmp/lsm-" + std::to_string(getuid());
     std::string d = base + "/lsm";
     std::error_code ec;
@@ -172,8 +174,33 @@ std::string runtime_dir() {
     return d;
 }
 
+std::string running_qmp_socket(const std::string& vm, const char* channel) {
+    const std::string pid = read_file(vm_dir(vm) + "/qemu.pid");
+    if (pid.empty() || std::atoi(pid.c_str()) <= 0) return {};
+    const std::string cmdline = read_file("/proc/" + std::to_string(std::atoi(pid.c_str())) + "/cmdline");
+    const std::string tail = std::string("-") + channel + ".sock";
+    std::vector<std::string> args;
+    for (size_t at = 0; at < cmdline.size();) {
+        size_t end = cmdline.find('\0', at);
+        if (end == std::string::npos) end = cmdline.size();
+        args.push_back(cmdline.substr(at, end - at));
+        at = end + 1;
+    }
+    for (size_t i = 0; i + 1 < args.size(); ++i) {
+        if (args[i] != "-qmp" || args[i + 1].rfind("unix:", 0) != 0) continue;
+        std::string path = args[i + 1].substr(5, args[i + 1].find(',') - 5);
+        if (path.size() > tail.size() && path.compare(path.size() - tail.size(), tail.size(), tail) == 0 && fs::exists(path))
+            return path;
+    }
+    return {};
+}
 std::string qmp_socket(const std::string& vm, const char* channel) {
-    return runtime_dir() + "/" + vm + "-" + channel + ".sock";
+    const std::string here = runtime_dir() + "/" + vm + "-" + channel + ".sock";
+    if (fs::exists(here)) return here;
+    // A QEMU started from another session ($XDG_RUNTIME_DIR unset) or by an older LSM (sockets in
+    // the VM folder) keeps its sockets where it made them: use those rather than the shared monitor.
+    if (std::string p = running_qmp_socket(vm, channel); !p.empty()) return p;
+    return here;
 }
 
 std::string guest_key() { return lsm_root() + "/guest/id_ed25519"; }

@@ -88,6 +88,8 @@ Add `~/.local/bin` to your `PATH` if it is not there already. The LSM app is bui
 or newer is installed (`libgtk-4-dev` on Debian and Ubuntu, `gtk4-devel` on Fedora, `gtk4` on Arch).
 `-DLSM_LAUNCHER=OFF` skips it.
 
+To run the tests, which need no VM, use `ctest --test-dir build --output-on-failure`. The package builds run them too.
+
 ## Check the host
 
 ```sh
