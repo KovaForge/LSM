@@ -12,6 +12,10 @@ lsm setup --accept-license
 
 The run is unattended and takes one to two hours. Start it and do something else.
 
+:::{important}
+Don't click through Apple's Setup Assistant if the VM window is visible during setup (`REIMS_VGPU_WINDOW=1`). Creating an account there can turn on FileVault, and setup then fails in Recovery with "macOS couldn't be set up for LSM". Leave the window alone, or start over with a fresh setup.
+:::
+
 ## If setup stops partway
 
 Run the same command again. It picks up where it left off.
