@@ -15,6 +15,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -41,6 +42,9 @@ public:
     // Premultiplied BGRA, w*4 stride.
     virtual void present(uint32_t wid, int w, int h, std::vector<uint8_t>&& px) = 0;
     virtual void guest_clipboard(const std::string& text) = 0;
+    // Tiling: Streamer::arrange finished. fits is false when the window kept a size of its own
+    // (fixed-size windows like Calculator, or a minimum size larger than the tile).
+    virtual void arranged(uint32_t wid, bool fits) { (void)wid; (void)fits; }
 };
 
 class Streamer {
@@ -60,6 +64,15 @@ public:
     void close_window(uint32_t wid);
     // 0: hand the point to the guest, 1: empty title bar (drag natively), 2: minimize button.
     int hit_test(uint32_t wid, int lx, int ly);
+
+    // Tiling: moves and resizes a runtime window to this frame (runtime points) by dragging its
+    // corners, which needs no macOS permission. Thread-safe; the newest frame per window wins.
+    void arrange(uint32_t wid, int x, int y, int w, int h);
+    // Tiling: what's where on the host. The crop shows whatever is on top in the runtime, so a
+    // tiled window on screen goes above windows from hidden workspaces, and a floating one on
+    // screen above the tiled ones (as Hyprland draws them). arrange_float queues the latter.
+    void set_layout(std::set<uint32_t> hidden, std::set<uint32_t> tiled);
+    void arrange_float(uint32_t wid);
 
     bool launch_app(const std::string& bundle_or_path, std::string& err);
     void set_guest_clipboard(const std::string& text);
@@ -91,6 +104,12 @@ private:
     void vnc_loop();
     void input_loop();
     void apply_window_list(const std::string& list);
+    void arrange_loop();
+    void drag(int x0, int y0, int x1, int y1);
+    bool settle(uint32_t wid, const Win& before, Win& after, int first_ms = 500);
+    void uncover(const Win& g, const std::set<uint32_t>& over);
+    bool raise_if_covered(const Win& g, int x, int y);
+    void fill_screen(const Win& g);
     bool lookup(uint32_t wid, Win& out) const;
     void queue(const std::string& ev);
     void queue_abs(int gx, int gy);
@@ -136,7 +155,16 @@ private:
     std::atomic<int> watch_pid_{-1};
     std::atomic<int64_t> last_raise_ms_{0};
 
-    std::thread watch_t_, capture_t_, vnc_t_, input_t_;
+    struct Rect { int x = 0, y = 0, w = 0, h = 0; };
+    std::mutex ar_mu_;
+    std::condition_variable ar_cv_;
+    std::map<uint32_t, Rect> ar_q_;           // frames to apply, by window
+    std::map<uint32_t, std::pair<Rect, Rect>> ar_done_;   // last frame asked for, and what macOS made of it
+    std::set<uint32_t> hidden_, tiled_;       // tiling: windows on hidden workspaces, tiled ones on screen
+    std::map<uint32_t, int64_t> uncovered_ms_; // tiling: last raise per window
+    std::atomic<bool> arranging_{false};      // a corner drag is running: host pointer input waits
+
+    std::thread watch_t_, capture_t_, vnc_t_, input_t_, arrange_t_;
 };
 
 } // namespace lsm::lnx

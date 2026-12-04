@@ -194,6 +194,7 @@ void Streamer::start() {
     capture_t_ = std::thread(&Streamer::capture_loop, this);
     vnc_t_ = std::thread(&Streamer::vnc_loop, this);
     input_t_ = std::thread(&Streamer::input_loop, this);
+    arrange_t_ = std::thread(&Streamer::arrange_loop, this);
 }
 
 void Streamer::stop() {
@@ -202,7 +203,8 @@ void Streamer::stop() {
     if (int s = vnc_sock_.load(); s >= 0) shutdown(s, SHUT_RDWR);
     in_cv_.notify_all();
     cap_cv_.notify_all();
-    for (auto* t : {&watch_t_, &capture_t_, &vnc_t_, &input_t_})
+    ar_cv_.notify_all();
+    for (auto* t : {&watch_t_, &capture_t_, &vnc_t_, &input_t_, &arrange_t_})
         if (t->joinable()) t->join();
     std::lock_guard<std::mutex> lk(sh_mu_);
     kill_proc(sh_);
@@ -336,6 +338,9 @@ void Streamer::after_connect() {
         if (!pw.empty())
             quick("sysadminctl -secureTokenStatus wsm 2>&1 | grep -q ENABLED || sudo -n sysadminctl -secureTokenOn wsm -password " +
                   sh_quote(pw) + " -adminUser wsm -adminPassword " + sh_quote(pw) + " >/dev/null 2>&1", nullptr, 30000);
+        // Tiling: a key for Window > Fill (see fill_screen). Adds to the user's own key equivalents.
+        if (tiling_enabled())
+            quick("defaults write -g NSUserKeyEquivalents -dict-add Fill '@~^f'", nullptr, 15000);
         // Keys go in as physical positions, so macOS has to use the host's layout.
         const std::string id = mac_layout(host_layout());
         std::string out;
@@ -505,6 +510,257 @@ void Streamer::apply_window_list(const std::string& list) {
     for (uint32_t pid : quit_pids)
         std::thread([this, pid] { quick("kill -TERM " + std::to_string(pid), nullptr, 15000); }).detach();
     if (!changed.empty() || !gone.empty()) { cap_kick_.store(true); cap_cv_.notify_one(); }
+}
+
+// Tiling. Hyprland decides each window's size; macOS has to give the window the same frame so
+// the crop fits the tile 1:1. Without Accessibility access (which SIP keeps us from granting
+// over SSH) the only way is the user's: drag the window's corners, through the same QMP input
+// as the host's pointer. Bottom-right out to cover both frames, top-left to the new origin,
+// bottom-right to the new size: every step keeps the window at least as large as the target,
+// so no step runs into a minimum size. A window that doesn't move at all can't be resized.
+void Streamer::arrange(uint32_t wid, int x, int y, int w, int h) {
+    {
+        std::lock_guard<std::mutex> lk(ar_mu_);
+        ar_q_[wid] = Rect{x, y, w, h};
+    }
+    ar_cv_.notify_one();
+}
+
+// macOS ignores short corner drags now and then (12 pt toward a screen edge, say). Swinging 40 pt
+// the other way first, or past the target where the screen ends, makes every drag a long one;
+// the corner still ends at (x1, y1).
+void Streamer::set_layout(std::set<uint32_t> hidden, std::set<uint32_t> tiled) {
+    std::lock_guard<std::mutex> lk(ar_mu_);
+    hidden_ = std::move(hidden);
+    tiled_ = std::move(tiled);
+}
+
+void Streamer::arrange_float(uint32_t wid) {
+    {
+        std::lock_guard<std::mutex> lk(ar_mu_);
+        ar_q_[wid] = Rect{0, 0, -1, -1};
+    }
+    ar_cv_.notify_one();
+}
+
+// Another app's window from the set `over` on top of this one in the runtime: raise this app.
+void Streamer::uncover(const Win& g, const std::set<uint32_t>& over) {
+    {
+        std::lock_guard<std::mutex> lk(ar_mu_);
+        auto it = uncovered_ms_.find(g.wid);
+        if (it != uncovered_ms_.end() && now_ms() - it->second < 2000) return;
+    }
+    bool covered = false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (auto& [wid, o] : wins_)
+            covered |= over.contains(wid) && o.z > g.z && o.pid != g.pid &&
+                       o.x < g.x + g.w && g.x < o.x + o.w && o.y < g.y + g.h && g.y < o.y + o.h;
+    }
+    if (!covered || g.bundle.empty()) return;
+    {
+        std::lock_guard<std::mutex> lk(ar_mu_);
+        uncovered_ms_[g.wid] = now_ms();
+    }
+    quick("open -b " + sh_quote(g.bundle), nullptr, 15000);
+    last_raise_ms_.store(now_ms());
+}
+
+void Streamer::drag(int x0, int y0, int x1, int y1) {
+    int sw, sh;
+    { std::lock_guard<std::mutex> lk(mu_); sw = screen_w_; sh = screen_h_; }
+    auto away = [](int from, int to, int size) {
+        if (from == to) return from;
+        const int dir = to > from ? 1 : -1;
+        const int back = from - 40 * dir;
+        return back >= 0 && back < size ? back : std::clamp(to + 40 * dir, 0, size - 1);
+    };
+    const int ax = away(x0, x1, sw), ay = away(y0, y1, sh);
+    queue_abs(x0, y0);
+    sleep_ms(30);
+    queue(btn_ev("left", true));
+    sleep_ms(40);
+    // In steps, so apps that resize live (Terminal) keep up before the button goes up.
+    for (int i = 1; i <= 6; ++i) { queue_abs(x0 + (ax - x0) * i / 6, y0 + (ay - y0) * i / 6); sleep_ms(12); }
+    for (int i = 1; i <= 8; ++i) { queue_abs(ax + (x1 - ax) * i / 8, ay + (y1 - ay) * i / 8); sleep_ms(12); }
+    sleep_ms(50);
+    queue(btn_ev("left", false));
+}
+
+// Waits for the window list to show the drag's result: no change for 300 ms (the list updates
+// every 100 ms, and apps can go on resizing after the button is up), or first_ms of nothing at all.
+bool Streamer::settle(uint32_t wid, const Win& before, Win& after, int first_ms) {
+    auto same = [](const Win& a, const Win& b) { return a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h; };
+    const int64_t start = now_ms();
+    int64_t last_change = 0;
+    after = before;
+    while (running_.load()) {
+        sleep_ms(40);
+        Win now;
+        if (!lookup(wid, now)) return false;
+        const int64_t t = now_ms();
+        if (!same(now, after)) { after = now; last_change = t; }
+        if (last_change ? t - last_change >= 300 : t - start >= first_ms) break;
+        if (t - start >= 2500) break;
+    }
+    return lookup(wid, after);
+}
+
+// A grab point under another window would drag that one: bring this app forward first, and
+// wait until the window list shows it on top there.
+bool Streamer::raise_if_covered(const Win& g, int x, int y) {
+    auto covered = [&] {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto self = wins_.find(g.wid);
+        if (self == wins_.end()) return false;
+        for (auto& [wid, o] : wins_)
+            if (wid != g.wid && o.z > self->second.z && x >= o.x && x < o.x + o.w && y >= o.y && y < o.y + o.h) return true;
+        return false;
+    };
+    if (!covered()) return true;
+    if (g.bundle.empty()) return false;
+    quick("open -b " + sh_quote(g.bundle), nullptr, 15000);
+    last_raise_ms_.store(now_ms());
+    for (int64_t until = now_ms() + 1000; covered() && now_ms() < until && running_.load();) sleep_ms(40);
+    sleep_ms(60);
+    return !covered();
+}
+
+// A window partly off screen has a corner nobody can grab. macOS's Window > Fill brings it back
+// on screen; LSM binds it to Control-Option-Command-F (after_connect), which apps started since
+// then know. It acts on the app's front window, so the app comes forward first.
+void Streamer::fill_screen(const Win& g) {
+    if (g.bundle.empty()) return;
+    quick("open -b " + sh_quote(g.bundle), nullptr, 15000);
+    last_raise_ms_.store(now_ms());
+    sleep_ms(250);
+    for (const char* k : {"meta_l", "alt", "ctrl", "f"}) { queue(key_ev(k, true)); sleep_ms(20); }
+    for (const char* k : {"f", "ctrl", "alt", "meta_l"}) { queue(key_ev(k, false)); sleep_ms(20); }
+    Win after = g;
+    settle(g.wid, g, after, 1500);   // Fill animates, after the app gets to the key
+}
+
+void Streamer::arrange_loop() {
+    constexpr int kInset = 3;    // macOS's resize handle: just inside the corner
+    constexpr int kSlack = 32;   // size increments (Terminal's character grid) still count as a fit
+    std::map<uint32_t, int> misses;   // arrangements in a row that didn't reach the frame
+    std::map<uint32_t, int64_t> wait_until;   // blocked: try again after this
+    const bool trace = !env("TILE_DEBUG").empty();
+    while (running_.load()) {
+        uint32_t wid = 0;
+        Rect t;
+        {
+            std::unique_lock<std::mutex> lk(ar_mu_);
+            ar_cv_.wait_for(lk, std::chrono::milliseconds(200), [&] { return !ar_q_.empty() || !running_.load(); });
+            if (ar_q_.empty()) continue;
+            wid = ar_q_.begin()->first;
+            t = ar_q_.begin()->second;
+            ar_q_.erase(ar_q_.begin());
+        }
+        Win g;
+        if (!lookup(wid, g) || g.layer != 0) continue;
+        std::set<uint32_t> hidden, tiled;
+        {
+            std::lock_guard<std::mutex> lk(ar_mu_);
+            hidden = hidden_;
+            tiled = tiled_;
+        }
+        if (t.w < 0) { uncover(g, tiled); continue; }   // floating on screen: above the tiles
+        int sw, sh;
+        { std::lock_guard<std::mutex> lk(mu_); sw = screen_w_; sh = screen_h_; }
+        // macOS keeps windows below its menu bar and on screen.
+        t.x = std::clamp(t.x, 0, std::max(0, sw - 64));
+        t.y = std::clamp(t.y, kMenuBarPt, std::max(kMenuBarPt, sh - 64));
+        t.w = std::clamp(t.w, 64, sw - t.x);
+        t.h = std::clamp(t.h, 64, sh - t.y);
+        auto is = [](const Win& a, const Rect& r) { return a.x == r.x && a.y == r.y && a.w == r.w && a.h == r.h; };
+        auto near = [](const Win& a, const Rect& r, int d) {
+            return std::abs(a.x - r.x) <= 2 && std::abs(a.y - r.y) <= 2 && std::abs(a.w - r.w) <= d && std::abs(a.h - r.h) <= d;
+        };
+        if (near(g, t, 2)) { misses.erase(wid); uncover(g, hidden); continue; }
+        if (auto w = wait_until.find(wid); w != wait_until.end() && now_ms() < w->second) continue;
+        {
+            // Asked for this frame before and macOS made the window what it still is: done.
+            std::lock_guard<std::mutex> lk(ar_mu_);
+            auto it = ar_done_.find(wid);
+            if (it != ar_done_.end()) {
+                const Rect& a = it->second.first;
+                if (a.x == t.x && a.y == t.y && a.w == t.w && a.h == t.h && is(g, it->second.second)) continue;
+            }
+        }
+        // Couldn't even start (off screen, a corner under its own app's window): try again at the
+        // next sync, at most 3 s from now, and float the window after 3 such rounds.
+        auto give_up = [&](const char* why) {
+            if (trace) log_line("tile", g.owner + ": " + why);
+            if (++misses[wid] < 3) { wait_until[wid] = now_ms() + 3000; return; }
+            misses.erase(wid);
+            wait_until.erase(wid);
+            log_line("tile", g.owner + ": " + why + "; floating");
+            out_.arranged(wid, false);
+        };
+        // Both grab points on screen? (Fill itself leaves a window 1 pt past the left edge.)
+        auto off_screen = [&] { return g.x + kInset < 0 || g.y + kInset < 0 || g.x + g.w - kInset >= sw || g.y + g.h - kInset >= sh; };
+        arranging_.store(true);
+        if (off_screen()) {
+            if (trace) log_line("tile", g.owner + " is partly off screen: Window > Fill");
+            fill_screen(g);
+            if (!lookup(wid, g) || off_screen()) {
+                arranging_.store(false);
+                if (lookup(wid, g)) give_up("partly off screen, and Window > Fill didn't bring it back");
+                continue;
+            }
+        }
+        bool stuck = false, blocked = false;
+        auto step = [&](int x0, int y0, int x1, int y1) {
+            if (stuck || blocked || (x0 == x1 && y0 == y1)) return;
+            if (trace) log_line("tile", "drag " + g.owner + " (" + std::to_string(x0) + "," + std::to_string(y0) + ") -> (" +
+                                         std::to_string(x1) + "," + std::to_string(y1) + ")");
+            // Nothing moved: the grab may have hit another window (the list lags), so try once more.
+            for (int attempt = 0; attempt < 2; ++attempt) {
+                // Still under another window (one of the same app): dragging would move that one.
+                if (!raise_if_covered(g, x0, y0)) { blocked = true; return; }
+                drag(x0, y0, x1, y1);
+                Win after = g;
+                if (!settle(wid, g, after)) { stuck = true; return; }
+                if (!is(after, Rect{g.x, g.y, g.w, g.h})) { g = after; return; }
+            }
+            stuck = true;
+        };
+        const int r = std::max(g.x + g.w, t.x + t.w), b = std::max(g.y + g.h, t.y + t.h);
+        step(g.x + g.w - kInset, g.y + g.h - kInset, r - kInset, b - kInset);
+        step(g.x + kInset, g.y + kInset, t.x + kInset, t.y + kInset);
+        step(g.x + g.w - kInset, g.y + g.h - kInset, t.x + t.w - kInset, t.y + t.h - kInset);
+        arranging_.store(false);
+        if (!lookup(wid, g)) continue;
+        const bool fits = near(g, t, kSlack);
+        bool newer;
+        {
+            std::lock_guard<std::mutex> lk(ar_mu_);
+            newer = ar_q_.contains(wid);
+        }
+        if (newer) continue;   // the layout moved on meanwhile; judge the next frame instead
+        if (blocked) { give_up("a corner is under another of its windows"); continue; }
+        wait_until.erase(wid);
+        // A window that never moved has a fixed size. One that moved but isn't exact gets a second try:
+        // the first drag of a window macOS itself tiled (Window > Fill) only restores its old size.
+        // Then within kSlack fits; further off means a minimum or maximum size.
+        if (!near(g, t, 2) && !stuck && ++misses[wid] < 2) {   // (shared with give_up's rounds)
+            {
+                std::lock_guard<std::mutex> lk(ar_mu_);
+                ar_q_.emplace(wid, t);
+            }
+            continue;
+        }
+        misses.erase(wid);
+        uncover(g, hidden);
+        if (fits) {
+            std::lock_guard<std::mutex> lk(ar_mu_);
+            ar_done_[wid] = {t, Rect{g.x, g.y, g.w, g.h}};
+        }
+        log_line("tile", g.owner + " " + std::to_string(g.w) + "x" + std::to_string(g.h) + "+" + std::to_string(g.x) + "+" +
+                 std::to_string(g.y) + (fits ? "" : " (keeps its own size; floating)"));
+        out_.arranged(wid, fits);
+    }
 }
 
 bool Streamer::lookup(uint32_t wid, Win& out) const {
@@ -868,11 +1124,13 @@ bool Streamer::to_guest(uint32_t wid, double lx, double ly, int& gx, int& gy, Wi
 }
 
 void Streamer::mouse_move(uint32_t wid, double lx, double ly) {
+    if (arranging_.load()) return;
     int gx, gy;
     if (to_guest(wid, lx, ly, gx, gy)) queue_abs(gx, gy);
 }
 
 void Streamer::mouse_button(uint32_t wid, double lx, double ly, int button, bool down) {
+    if (arranging_.load()) return;
     int gx, gy;
     if (!to_guest(wid, lx, ly, gx, gy)) return;
     queue_abs(gx, gy);
@@ -880,6 +1138,7 @@ void Streamer::mouse_button(uint32_t wid, double lx, double ly, int button, bool
 }
 
 void Streamer::scroll(uint32_t wid, double lx, double ly, double dy, double dx) {
+    if (arranging_.load()) return;
     int gx, gy;
     if (!to_guest(wid, lx, ly, gx, gy)) return;
     queue_abs(gx, gy);
