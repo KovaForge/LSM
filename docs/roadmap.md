@@ -1,12 +1,21 @@
 # Roadmap
 
-This is what I want to build. Nothing here has a date, and the order can change. The first two groups are plans. The last group is ideas.
+This is what I want to build. Nothing here has a date, and the order can change. LSM is alpha software, so everything below is subject to change.
+
+## Done, in alpha
+
+These exist, but are not verified on real hardware outside Omarchy.
+
+- **Release packages.** Every push to `main` builds a `.deb`, an `.rpm`, an AppImage and a `.tar.gz` and publishes them as a [GitHub prerelease](https://github.com/janoschbl/LSM/releases). See [Releases](releases.md).
+- **Automated install checks** in Ubuntu 22.04, 24.04 and 26.04, Debian 12 and 13, and Fedora 43 and 45 containers, on GitHub Actions and on Depot CI.
 
 ## Next
 
 - **Tiling by default.** Today Mac windows need a float rule in Hyprland, so they sit on top of your layout. I want them to join the tiling layout like any other window, with floating as the exception for dialogs and popups.
-- **Ubuntu and Debian.** Tested on a stock install, with a `.deb` so you don't have to build from source.
-- **Fedora.** Same thing, with an `.rpm`.
+- **Ubuntu and Debian on real hardware.** Boot macOS with the `.deb` on a stock install and fix what breaks.
+- **Fedora on real hardware.** Same thing with the `.rpm`.
+- **Reims in the packages**, or a package for it, so one install gets everything.
+- **An apt and dnf repository**, so updates come through the package manager.
 - **Other Hyprland and tiling setups.** Omarchy is the only tested host right now.
 
 ## Soon
@@ -32,6 +41,6 @@ These are things that would be cool. I haven't committed to any of them.
 - A lighter runtime mode that uses less RAM and disk.
 - The iOS Simulator, and USB passthrough for debugging on a real iPhone from Xcode.
 - A setup wizard, so the first run needs no terminal.
-- Packages for the AUR, Flatpak and AppImage.
+- Packages for the AUR and Flatpak.
 
 If you want something on this list sooner, [open an issue](https://github.com/janoschbl/LSM/issues).
