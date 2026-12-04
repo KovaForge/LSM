@@ -64,7 +64,9 @@ ssh -V
 check_lsm "$root/bin/lsm" "$root/share/lsm/lsm-guest"
 
 echo '== AppImage (extracted, containers have no FUSE)'
-(cd -- "$scratch" && "$appimage" --appimage-extract >/dev/null)
+# Downloads lose the executable bit (artifacts and release assets alike), as for users.
+install -m 755 "$appimage" "$scratch/lsm.AppImage"
+(cd -- "$scratch" && ./lsm.AppImage --appimage-extract >/dev/null)
 check_lsm "$scratch/squashfs-root/AppRun" "$scratch/squashfs-root/usr/share/lsm/lsm-guest"
 rm -rf "$scratch/squashfs-root"
 
