@@ -216,9 +216,11 @@ bool write_hypr(const HostDesktop& d, std::string& err) {
             body += "hl.bind(" + lua_str(keys) + ", hl.dsp.exec_cmd(" + lua_str(cmd) + "), { description = " + lua_str(name) + " })\n";
         } else {
             std::replace(name.begin(), name.end(), ',', ' ');
+            // "SUPER + ALT + S" -> mods "SUPER ALT", key "S".
             auto plus = keys.rfind(" + ");
-            std::string mods = keys.substr(0, plus), key = keys.substr(plus + 3);
-            mods.erase(std::remove(mods.begin(), mods.end(), '+'), mods.end());
+            std::string mods, key = keys.substr(plus + 3);
+            for (auto& w : words(keys.substr(0, plus)))
+                if (w != "+") mods += (mods.empty() ? "" : " ") + w;
             body += "bindd = " + mods + ", " + key + ", " + name + ", exec, " + cmd + "\n";
         }
     }
@@ -337,8 +339,11 @@ HostDesktop detect_desktop() {
     d.hypr_file = hypr_dir + (d.hypr_lua ? "/lsm.lua" : "/lsm.conf");
     if (hypr) {
         // Under uwsm, systemd starts ~/.config/autostart. Plain Hyprland only runs its own exec hooks.
+        // The answer, not the exit code: systemctl in a chroot ignores the query and exits 0.
+        std::string active;
         d.xdg_autostart = on_path("systemctl") &&
-                          run({"systemctl", "--user", "is-active", "--quiet", "xdg-desktop-autostart.target"}, nullptr, 5000) == 0;
+                          run({"systemctl", "--user", "is-active", "xdg-desktop-autostart.target"}, &active, 5000) == 0 &&
+                          active.rfind("active", 0) == 0;
         d.can_shortcut = on_path("hyprctl") || fs::exists(hypr_dir);
     }
     if (d.kind == DesktopKind::Gnome && on_path("gsettings")) {
