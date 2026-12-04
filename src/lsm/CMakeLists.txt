@@ -24,7 +24,6 @@ add_executable(lsm
 target_compile_options(lsm PRIVATE -Wall -Wextra)
 target_link_libraries(lsm PRIVATE lsmcore SDL3::SDL3)
 
-include(GNUInstallDirs)
 install(TARGETS lsm RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(DIRECTORY ${PROJECT_SOURCE_DIR}/src/lsm-guest/ DESTINATION ${CMAKE_INSTALL_DATADIR}/lsm/lsm-guest)
 install(FILES ${PROJECT_SOURCE_DIR}/assets/branding/lsm-mac.svg
