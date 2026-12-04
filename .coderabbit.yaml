@@ -1,0 +1,3 @@
+# CodeRabbit: no "review in progress" status comment on pull requests.
+reviews:
+  review_status: false
