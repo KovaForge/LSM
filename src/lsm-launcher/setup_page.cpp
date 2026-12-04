@@ -690,7 +690,9 @@ GtkWidget* setup_page_new(GtkWindow* parent, SetupHooks hooks) {
 void setup_page_update() {
     if (!P) return;
     SetupStatus st;
-    const bool have = read_setup_status(st);
+    bool have = read_setup_status(st);
+    // A finished run whose macOS was removed since (runtime-ready gone): start over.
+    if (have && st.state == "done" && !fs::exists(lsm_root() + "/runtime-ready")) have = false;
     const bool alive = have && setup_alive(st);
     // Any run this window or another started, or one that ended: the progress page shows it.
     const bool show = P->launched_ms || (have && (alive || st.state == "failed" || st.state == "running" || st.state == "done"));
