@@ -27,7 +27,11 @@ std::string vm_dir(const std::string& vm);
 std::string default_vm();
 // Per-login scratch for sockets and frame dumps ($XDG_RUNTIME_DIR/lsm); created on first use.
 std::string runtime_dir();
+// LSM's own QMP socket for channel ("in", "cap"): the runtime dir's, else the one the running QEMU
+// was started with (another session's runtime dir, or an older LSM's VM folder).
 std::string qmp_socket(const std::string& vm, const char* channel);
+// The running QEMU's -qmp unix socket whose name ends in -<channel>.sock; empty when none.
+std::string running_qmp_socket(const std::string& vm, const char* channel);
 std::string guest_key();      // the runtime's SSH key (made by setup)
 
 // A child process with its stdin/stdout (stderr merged into stdout) as pipes.
