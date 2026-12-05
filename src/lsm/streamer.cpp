@@ -1,4 +1,5 @@
 #include "streamer.hpp"
+#include "window_scene.hpp"
 #include "provision.hpp"
 #include "qmp.hpp"
 
@@ -28,7 +29,7 @@ const char* kDisconnected = "\x01";
 
 // Runtime-side window reporter. Prints "S <w> <h>" once, then "W <list>" whenever the set of
 // windows or their geometry changes ("K" as a keepalive otherwise), and "C <base64>" when an
-// app copies text. Entries are wid|pid|layer|x|y|w|h|owner|bundle, separated by ';'.
+// app copies text. Entries are wid|pid|layer|x|y|w|h|owner|bundle|overlay, separated by ';'.
 const char* kWindowScript = R"JXA(
 ObjC.import('CoreGraphics'); ObjC.import('AppKit');
 var so = $.NSFileHandle.fileHandleWithStandardOutput;
@@ -59,7 +60,7 @@ out("S " + Math.round(f.size.width) + " " + Math.round(f.size.height));
 var skip = {"Window Server":1,"Dock":1,"SystemUIServer":1,"Control Center":1,"Spotlight":1,
   "Notification Center":1,"NotificationCenter":1,"WindowManager":1,"Wallpaper":1,"loginwindow":1,
   "TextInputMenuAgent":1,"TextInputSwitcher":1,"universalAccessAuthWarn":1,"CursorUIViewService":1,
-  "Finder":1,"KeyboardSetupAssistant":1,"Installer Progress":1,"Setup Assistant":1,"SetupAssistantSpringboard":1};
+  "Finder":1,"KeyboardSetupAssistant":1,"Installer Progress":1,"SetupAssistantSpringboard":1};
 var bundles = {};
 function bid(pid) {
   if (bundles[pid] !== undefined) return bundles[pid];
@@ -80,13 +81,20 @@ while (true) {
   var r = [];
   for (var i = l.length - 1; i >= 0; i--) {   // back to front
     var w = l[i], L = w.kCGWindowLayer, o = w.kCGWindowOwnerName || "";
-    if (L < 0 || L >= 500 || L == 20 || L == 24 || L == 25) continue;
-    if (skip[o] || w.kCGWindowAlpha === 0) continue;
+    if (w.kCGWindowAlpha === 0) continue;
     var b = w.kCGWindowBounds;
     if (b.Width < 24 || b.Height < 16) continue;
     if (b.Width > 2 * f.size.width || b.Height > 2 * f.size.height) continue;
+    var bundle = bid(w.kCGWindowOwnerPID);
+    var systemOverlay = o == "Notification Center" || o == "NotificationCenter" ||
+        o == "UserNotificationCenter" || o == "Control Center" ||
+        bundle == "com.apple.notificationcenterui" || bundle == "com.apple.dt.CommandLineTools.installondemand";
+    if (systemOverlay) {
+      // These processes also own transparent, screen-size event surfaces.
+      if (b.Width >= f.size.width && b.Height >= f.size.height) continue;
+    } else if (skip[o] || L < 0 || L >= 500 || L == 20 || L == 24 || L == 25) continue;
     r.push([w.kCGWindowNumber, w.kCGWindowOwnerPID, L, Math.round(b.X), Math.round(b.Y),
-            Math.round(b.Width), Math.round(b.Height), o.replace(/[|;]/g, " "), bid(w.kCGWindowOwnerPID)].join("|"));
+            Math.round(b.Width), Math.round(b.Height), o.replace(/[|;]/g, " "), bundle, systemOverlay ? 1 : 0].join("|"));
   }
   var s = r.join(";");
   if (s != last || ++n % 40 == 0) { out("W " + s); last = s; } else out("K");
@@ -182,19 +190,24 @@ std::string btn_ev(const char* b, bool down) {
 
 } // namespace
 
-Streamer::Streamer(Presenter& out, std::string vm, int ssh_port)
-    : out_(out), vm_(std::move(vm)), vm_dir_(vm_dir(vm_)), root_(lsm_root()), ssh_port_(ssh_port) {}
+Streamer::Streamer(Presenter& out, std::string vm, int ssh_port, CaptureMode mode)
+    : out_(out), vm_(std::move(vm)), vm_dir_(vm_dir(vm_)), root_(lsm_root()), ssh_port_(ssh_port), mode_(mode) {}
 
 Streamer::~Streamer() { stop(); }
 
 void Streamer::start() {
     if (running_.exchange(true)) return;
     fs::create_directories(root_ + "/tmp");
-    watch_t_ = std::thread(&Streamer::watch_loop, this);
-    capture_t_ = std::thread(&Streamer::capture_loop, this);
-    vnc_t_ = std::thread(&Streamer::vnc_loop, this);
-    input_t_ = std::thread(&Streamer::input_loop, this);
-    arrange_t_ = std::thread(&Streamer::arrange_loop, this);
+    if (mode_ == CaptureMode::Independent) {
+        watch_t_ = std::thread(&Streamer::independent_watch, this);
+        input_t_ = std::thread(&Streamer::independent_input, this);
+    } else {
+        watch_t_ = std::thread(&Streamer::watch_loop, this);
+        capture_t_ = std::thread(&Streamer::capture_loop, this);
+        vnc_t_ = std::thread(&Streamer::vnc_loop, this);
+        input_t_ = std::thread(&Streamer::input_loop, this);
+        arrange_t_ = std::thread(&Streamer::arrange_loop, this);
+    }
 }
 
 void Streamer::stop() {
@@ -206,6 +219,7 @@ void Streamer::stop() {
     ar_cv_.notify_all();
     for (auto* t : {&watch_t_, &capture_t_, &vnc_t_, &input_t_, &arrange_t_})
         if (t->joinable()) t->join();
+    if (profile_t_.joinable()) profile_t_.join();
     std::lock_guard<std::mutex> lk(sh_mu_);
     kill_proc(sh_);
 }
@@ -274,29 +288,47 @@ bool Streamer::launch_app(const std::string& app, std::string& err) {
 
 size_t Streamer::window_count() const {
     std::lock_guard<std::mutex> lk(mu_);
-    return wins_.size();
+    return std::count_if(wins_.begin(), wins_.end(), [](const auto& entry) { return entry.second.presented(); });
 }
 
-static std::string json_str(const std::string& s) {
-    std::string o = "\"";
-    for (unsigned char c : s) {
-        if (c == '"' || c == '\\') { o += '\\'; o += static_cast<char>(c); }
-        else if (c < 0x20) { char b[8]; std::snprintf(b, sizeof(b), "\\u%04x", c); o += b; }
-        else o += static_cast<char>(c);
+static std::string json_string(const std::string& text) {
+    std::string out = "\"";
+    constexpr char hex[] = "0123456789abcdef";
+    for (unsigned char c : text) {
+        if (c == '"' || c == '\\') { out += '\\'; out += char(c); }
+        else if (c < 32) { out += "\\u00"; out += hex[c >> 4]; out += hex[c & 15]; }
+        else out += char(c);
     }
-    return o + "\"";
+    return out + '"';
+}
+
+static const char* kind_name(WindowKind kind) {
+    switch (kind) {
+        case WindowKind::Dialog: return "dialog";
+        case WindowKind::Menu: return "menu";
+        case WindowKind::Suggestion: return "suggestion";
+        case WindowKind::Tooltip: return "tooltip";
+        case WindowKind::Overlay: return "overlay";
+        default: return "window";
+    }
 }
 
 std::string Streamer::debug_json() const {
     std::lock_guard<std::mutex> lk(mu_);
     std::ostringstream o;
     o << "{\"screen\":[" << screen_w_ << "," << screen_h_ << "],\"scale\":" << scale_.load()
+      << ",\"capture\":" << json_string(mode_ == CaptureMode::Independent ? "independent" : "desktop-crop")
+      << ",\"capture_status\":" << json_string(capture_status_)
       << ",\"vnc\":" << (vnc_live_.load() ? "true" : "false") << ",\"windows\":[";
     bool first = true;
     for (auto& [wid, g] : wins_) {
+        if (!g.presented()) continue;
         o << (first ? "" : ",") << "{\"wid\":" << wid << ",\"pid\":" << g.pid << ",\"layer\":" << g.layer
-          << ",\"owner\":" << json_str(g.owner) << ",\"bundle\":" << json_str(g.bundle) << ",\"x\":" << g.x << ",\"y\":" << g.y
-          << ",\"w\":" << g.w << ",\"h\":" << g.h << ",\"parent\":" << g.parent << "}";
+          << ",\"owner\":" << json_string(g.owner) << ",\"bundle\":" << json_string(g.bundle)
+          << ",\"title\":" << json_string(g.title) << ",\"x\":" << g.x << ",\"y\":" << g.y
+          << ",\"w\":" << g.w << ",\"h\":" << g.h << ",\"parent\":" << g.parent
+          << ",\"kind\":" << json_string(kind_name(g.kind)) << ",\"modal\":" << (g.modal ? "true" : "false")
+          << ",\"frames\":" << g.captured_frames << "}";
         first = false;
     }
     o << "]}";
@@ -327,19 +359,22 @@ static std::string mac_layout(const std::string& xkb) {
 }
 
 void Streamer::after_connect() {
-    // Runtime profile (idle services off, etc.); best effort, once per connection.
-    std::thread([this] {
-        quick("mkdir -p ~/Library/Caches/LSM/icons ~/Library/Caches/LSM/inbox", nullptr, 15000);
-        // An account made offline has no SecureToken; Tahoe then starts its per-user Setup Assistant
-        // (FileVault, Apple Account, ...) at every login until one is granted. The only user with
-        // none yet may grant itself one.
-        std::string pw = read_file(root_ + "/guest/password");
-        while (!pw.empty() && (pw.back() == '\n' || pw.back() == '\r')) pw.pop_back();
-        if (!pw.empty())
-            quick("sysadminctl -secureTokenStatus wsm 2>&1 | grep -q ENABLED || sudo -n sysadminctl -secureTokenOn wsm -password " +
-                  sh_quote(pw) + " -adminUser wsm -adminPassword " + sh_quote(pw) + " >/dev/null 2>&1", nullptr, 30000);
-        // Tiling: a key for Window > Fill (see fill_screen). Adds to the user's own key equivalents.
-        if (tiling_enabled())
+    // Apply the runtime profile once per window session.
+    if (profile_t_.joinable()) return;
+    profile_t_ = std::thread([this] {
+        if (mode_ == CaptureMode::DesktopCrop) {
+            quick("mkdir -p ~/Library/Caches/LSM/icons ~/Library/Caches/LSM/inbox", nullptr, 15000);
+            // An account made offline has no SecureToken; Tahoe then starts its per-user Setup Assistant
+            // (FileVault, Apple Account, ...) at every login until one is granted. The only user with
+            // none yet may grant itself one.
+            std::string pw = read_file(root_ + "/guest/password");
+            while (!pw.empty() && (pw.back() == '\n' || pw.back() == '\r')) pw.pop_back();
+            if (!pw.empty())
+                quick("sysadminctl -secureTokenStatus wsm 2>&1 | grep -q ENABLED || sudo -n sysadminctl -secureTokenOn wsm -password " +
+                      sh_quote(pw) + " -adminUser wsm -adminPassword " + sh_quote(pw) + " >/dev/null 2>&1", nullptr, 30000);
+        }
+        if (!running()) return;
+        if (mode_ == CaptureMode::DesktopCrop && tiling_enabled())
             quick("defaults write -g NSUserKeyEquivalents -dict-add Fill '@~^f'", nullptr, 15000);
         // Keys go in as physical positions, so macOS has to use the host's layout.
         const std::string id = mac_layout(host_layout());
@@ -354,11 +389,18 @@ void Streamer::after_connect() {
             "$.TISEnableInputSource(s);$.TISSelectInputSource(s);'ok'";
         int rc = quick("osascript -l JavaScript -e " + sh_quote(js), &out, 15000);
         log_line("stream", "macOS keyboard layout " + id + (rc == 0 ? "" : " not set: " + out));
-        auto a = scp_argv(ssh_port_);
-        a.push_back(guest_scripts_dir() + "/agent/lsm-trim.sh");
-        a.push_back("wsm@127.0.0.1:Library/Caches/LSM/lsm-trim.sh");
-        if (run(a, nullptr, 60000) == 0) guest_exec("zsh ~/Library/Caches/LSM/lsm-trim.sh", nullptr, 120000);
-    }).detach();
+        if (mode_ == CaptureMode::Independent || !running()) return;
+        auto args = scp_argv(ssh_port_);
+        args.push_back(guest_scripts_dir() + "/agent/lsm-trim.sh");
+        args.push_back("wsm@127.0.0.1:Library/Caches/LSM/lsm-trim.sh");
+        const int port = ssh_port_;
+        std::thread([args = std::move(args), port] {
+            if (run(args, nullptr, 60000) != 0) return;
+            auto ssh = ssh_argv(port);
+            ssh.emplace_back("zsh ~/Library/Caches/LSM/lsm-trim.sh");
+            run(ssh, nullptr, 120000);
+        }).detach();
+    });
 }
 
 void Streamer::watch_loop() {
@@ -446,70 +488,110 @@ void Streamer::apply_window_list(const std::string& list) {
                 g.w = std::stoi(f[5]); g.h = std::stoi(f[6]);
             } catch (...) { continue; }
             g.owner = f[7]; g.bundle = f[8];
+            g.system_overlay = f.size() > 9 && f[9] == "1";
+            if (mode_ == CaptureMode::Independent) {
+                if (f.size() < 13 || !g.wid || !g.pid || g.w < 1 || g.h < 1 || g.w > 32768 || g.h > 32768) continue;
+                try { g.parent = static_cast<uint32_t>(std::stoul(f[10])); } catch (...) { continue; }
+                if (f[11] == "dialog") g.kind = WindowKind::Dialog;
+                else if (f[11] == "menu") g.kind = WindowKind::Menu;
+                else if (f[11] == "suggestion") g.kind = WindowKind::Suggestion;
+                else if (f[11] == "tooltip") g.kind = WindowKind::Tooltip;
+                else if (f[11] == "overlay") g.kind = WindowKind::Overlay;
+                else if (f[11] != "window") continue;
+                g.independent = true;
+                g.modal = f[12] == "1";
+                if (f.size() > 13) g.title = f[13];
+            }
+            if (seen.contains(g.wid)) continue;
             g.z = static_cast<int>(order.size());
             seen[g.wid] = g;
             order.push_back(g.wid);
         }
-        // Menus, popovers and sheets belong to the app's front-most normal window.
-        for (auto& [wid, g] : seen) {
-            if (g.layer == 0) continue;
+        // Anchor transient popovers to the app's front window or modal panel.
+        if (mode_ == CaptureMode::DesktopCrop) for (auto& [wid, g] : seen) {
+            if (g.is_toplevel()) continue;
             int best = -1;
             for (auto& [w2, p] : seen)
-                if (p.layer == 0 && p.pid == g.pid && p.z > best) { best = p.z; g.parent = w2; }
+                if (p.is_toplevel() && p.pid == g.pid && p.z > best) { best = p.z; g.parent = w2; }
         }
     }
 
+    const bool setup_visible = std::any_of(seen.begin(), seen.end(), [](const auto& entry) {
+        return entry.second.layer == 0 && entry.second.is_setup_assistant();
+    });
     std::vector<uint32_t> gone;
     std::vector<Win> changed;
-    std::vector<uint32_t> quit_pids;
+    bool scene_changed = false;
     {
         std::lock_guard<std::mutex> lk(mu_);
+        // The assistant dims the entire guest desktop, so crops of apps behind it just show
+        // the gray overlay. Show the assistant and its popups alone until it releases the desktop.
+        if (setup_visible && mode_ == CaptureMode::DesktopCrop)
+            std::erase_if(seen, [](const auto& entry) { return !entry.second.is_setup_assistant(); });
         std::string sig;
         for (auto& [wid, g] : seen)
             sig += std::to_string(wid) + ":" + std::to_string(g.z) + ":" + std::to_string(g.x) + "," + std::to_string(g.y) +
                    "," + std::to_string(g.w) + "," + std::to_string(g.h) + ";";
-        if (sig != stack_sig_ && !disconnected) { stack_sig_ = sig; stack_changed_ms_.store(now_ms()); }
-        // Closing an app's last window quits the app (after a short grace), as on Windows/Linux.
-        if (!disconnected) {
-            std::map<uint32_t, int> count;
-            for (auto& [wid, g] : seen) if (g.layer == 0) count[g.pid]++;
-            int64_t t = now_ms();
-            for (auto& [wid, g] : wins_)
-                if (g.layer == 0 && !count.count(g.pid)) pid_empty_since_.emplace(g.pid, t);
-            for (auto it = pid_empty_since_.begin(); it != pid_empty_since_.end();) {
-                if (count.count(it->first)) { it = pid_empty_since_.erase(it); continue; }
-                if (t - it->second > 2500) { quit_pids.push_back(it->first); it = pid_empty_since_.erase(it); continue; }
-                ++it;
+        scene_changed = !disconnected && sig != stack_sig_;
+        if (scene_changed) { stack_sig_ = sig; stack_changed_ms_.store(now_ms()); }
+        // The on-screen list can be empty during app switches or while an app is opening a
+        // document. Reconcile the viewer's windows without terminating the guest app.
+        for (auto it = wins_.begin(); it != wins_.end();) {
+            auto& g = it->second;
+            if (seen.contains(it->first)) {
+                g.missing = 0;
+            } else if (disconnected || mode_ == CaptureMode::Independent ||
+                       (setup_visible && !g.is_setup_assistant()) || ++g.missing >= 3) {
+                if (g.presented()) gone.push_back(it->first);
+                it = wins_.erase(it);
+                continue;
             }
+            ++it;
         }
-        // macOS can report no windows for ~100 ms while switching apps: a window is gone only
-        // after 3 lists in a row without it, or on disconnect.
-        for (auto& [wid, g] : wins_) {
-            if (seen.count(wid)) { g.missing = 0; continue; }
-            if (disconnected || ++g.missing >= 3) gone.push_back(wid);
-        }
-        for (uint32_t wid : gone) wins_.erase(wid);
         for (auto& [wid, s] : seen) {
             auto it = wins_.find(wid);
             if (it == wins_.end()) {
                 Win w = s;
                 w.changed_ms = now_ms();
                 wins_[wid] = w;
-                changed.push_back(w);
+                if (w.presented()) changed.push_back(w);
             } else {
                 Win& g = it->second;
-                bool moved = g.x != s.x || g.y != s.y || g.w != s.w || g.h != s.h || g.parent != s.parent;
-                g.x = s.x; g.y = s.y; g.w = s.w; g.h = s.h; g.layer = s.layer; g.z = s.z; g.parent = s.parent;
-                if (moved) { g.changed_ms = now_ms(); changed.push_back(g); }
+                const bool was_presented = g.presented();
+                bool moved = g.x != s.x || g.y != s.y || g.w != s.w || g.h != s.h ||
+                             g.parent != s.parent || g.layer != s.layer ||
+                             g.title != s.title || g.kind != s.kind || g.modal != s.modal;
+                g.x = s.x; g.y = s.y; g.w = s.w; g.h = s.h; g.layer = s.layer; g.z = s.z;
+                g.parent = s.parent; g.system_overlay = s.system_overlay; g.embedded = s.embedded;
+                g.kind = s.kind; g.modal = s.modal; g.title = std::move(s.title);
+                if (was_presented && !g.presented()) gone.push_back(wid);
+                if (g.presented() && (moved || !was_presented)) { g.changed_ms = now_ms(); changed.push_back(g); }
             }
         }
     }
-    for (uint32_t wid : gone) out_.destroy(wid);
-    double sc = scale_.load();
-    for (auto& w : changed) out_.upsert(w, sc);
-    for (uint32_t pid : quit_pids)
-        std::thread([this, pid] { quick("kill -TERM " + std::to_string(pid), nullptr, 15000); }).detach();
-    if (!changed.empty() || !gone.empty()) { cap_kick_.store(true); cap_cv_.notify_one(); }
+    for (uint32_t wid : gone) {
+        if (mode_ == CaptureMode::Independent) {
+            std::lock_guard<std::mutex> lk(frame_mu_);
+            frames_.erase(wid);
+        }
+        out_.destroy(wid);
+    }
+    if (mode_ == CaptureMode::Independent) {
+        // Refresh parent-relative placement whenever either endpoint changes.
+        // Visit parents first, even when WindowServer reports the child behind it.
+        std::set<uint32_t> mapped;
+        const auto upsert = [&](auto&& self, uint32_t wid) -> void {
+            if (!mapped.insert(wid).second) return;
+            Win w;
+            if (!lookup(wid, w) || !w.presented()) return;
+            if (w.parent) self(self, w.parent);
+            out_.upsert(w, 1.0);
+        };
+        for (uint32_t wid : order) upsert(upsert, wid);
+    } else {
+        for (auto& w : changed) out_.upsert(w, scale_.load());
+    }
+    if (scene_changed || disconnected) { cap_kick_.store(true); cap_cv_.notify_one(); }
 }
 
 // Tiling. Hyprland decides each window's size; macOS has to give the window the same frame so
@@ -904,15 +986,17 @@ void Streamer::capture_loop() {
     std::map<uint32_t, std::tuple<int, int, int, int>> prev_geom;
     std::set<uint32_t> redo;
     uint8_t key[3] = {48, 18, 16};   // BGR of the backdrop colour
-    int64_t last_full = 0;
+    int64_t last_full = 0, last_stack_change = 0;
     double last_scale = 0;
     while (running_.load()) {
         std::vector<Win> list;
+        int64_t stack_changed;
         {
             std::lock_guard<std::mutex> lk(mu_);
             for (auto& [wid, g] : wins_) list.push_back(g);
+            stack_changed = stack_changed_ms_.load();
         }
-        auto is_alive = [&](uint32_t wid) { for (auto& g : list) if (g.wid == wid) return true; return false; };
+        auto is_alive = [&](uint32_t wid) { for (auto& g : list) if (g.wid == wid && g.presented()) return true; return false; };
         for (auto* m : {&prev, &clean})
             for (auto it = m->begin(); it != m->end();) it = is_alive(it->first) ? std::next(it) : m->erase(it);
         for (auto it = prev_geom.begin(); it != prev_geom.end();) it = is_alive(it->first) ? std::next(it) : prev_geom.erase(it);
@@ -925,7 +1009,7 @@ void Streamer::capture_loop() {
             cap_cv_.wait_for(lk, std::chrono::milliseconds(150));
             continue;
         }
-        const bool settled = now_ms() - stack_changed_ms_.load() > 250;
+        const bool settled = now_ms() - stack_changed > 250;
         int64_t t0 = now_ms();
         // Right after input, screendumps (always fresh); otherwise VNC's pushed changes.
         const bool typing = now_ms() - last_input_ms_.load() < 1500;
@@ -953,6 +1037,8 @@ void Streamer::capture_loop() {
             bpp = 3;
             dx0 = 0; dy0 = 0; dx1 = fw; dy1 = fh;
         }
+        const bool scene_changed = stack_changed != last_stack_change;
+        last_stack_change = stack_changed;
         int sw, sh;
         { std::lock_guard<std::mutex> lk(mu_); sw = screen_w_; sh = screen_h_; }
         double sx = static_cast<double>(fw) / sw, sy = static_cast<double>(fh) / sh;
@@ -960,7 +1046,7 @@ void Streamer::capture_loop() {
             // Pixels per point changed (first frame, or a HiDPI runtime): re-size host windows.
             last_scale = sx;
             scale_.store(sx);
-            for (auto& g : list) out_.upsert(g, sx);
+            for (auto& g : list) if (g.presented()) out_.upsert(g, sx);
         }
         // Desktop colour, read where no window is.
         {
@@ -980,6 +1066,7 @@ void Streamer::capture_loop() {
         struct Out { uint32_t wid; int pw, ph; std::vector<uint8_t> px; int radius; int layer; };
         std::vector<Out> outs;
         for (const Win& g : list) {
+            if (!g.presented()) continue;
             int px = static_cast<int>(g.x * sx), py = static_cast<int>(g.y * sy);
             int pw = static_cast<int>(g.w * sx), ph = static_cast<int>(g.h * sy);
             if (px < 0) { pw += px; px = 0; }
@@ -992,18 +1079,19 @@ void Streamer::capture_loop() {
             auto geom = std::make_tuple(px, py, pw, ph);
             bool geom_changed = prev_geom[g.wid] != geom;
             const bool must_redo = settled && redo.count(g.wid);
-            if (!must_redo && !geom_changed && prev.count(g.wid) && !(dx0 < px + pw && px < dx1 && dy0 < py + ph && py < dy1)) continue;
+            if (!scene_changed && !must_redo && !geom_changed && prev.count(g.wid) && !(dx0 < px + pw && px < dx1 && dy0 < py + ph && py < dy1)) continue;
             if (settled) redo.erase(g.wid); else redo.insert(g.wid);
-            // Parts covered by other apps' windows inside the runtime are masked.
+            // Mask other windows and notifications, but keep this app's inline popups live.
             struct Rc { int x0, y0, x1, y1; };
-            std::vector<Rc> cover;
+            std::vector<Rc> cover, inline_popups;
             for (const Win& w2 : list) {
-                if (w2.wid == g.wid || w2.z <= g.z || w2.pid == g.pid) continue;
-                const int side = w2.layer == 0 ? 28 : 12, below = w2.layer == 0 ? 44 : 16;
+                if (w2.z <= g.z) continue;
+                const int side = w2.normal() ? 28 : 12, below = w2.normal() ? 44 : 16;
                 int ox0 = static_cast<int>((w2.x - side) * sx) - px, oy0 = static_cast<int>((w2.y - side) * sy) - py;
                 int ox1 = static_cast<int>((w2.x + w2.w + side) * sx) - px, oy1 = static_cast<int>((w2.y + w2.h + below) * sy) - py;
                 ox0 = std::max(ox0, 0); oy0 = std::max(oy0, 0); ox1 = std::min(ox1, pw); oy1 = std::min(oy1, ph);
-                if (ox0 < ox1 && oy0 < oy1) cover.push_back({ox0, oy0, ox1, oy1});
+                if (ox0 < ox1 && oy0 < oy1)
+                    (covers_window(w2, g) ? cover : inline_popups).push_back({ox0, oy0, ox1, oy1});
             }
             Out o{g.wid, pw, ph, {}, g.radius, g.layer};
             o.px.resize(static_cast<size_t>(pw) * ph * 4);
@@ -1014,20 +1102,25 @@ void Streamer::capture_loop() {
                 if (bpp == 4) { std::memcpy(d, s, stride); continue; }
                 for (int c = 0; c < pw; ++c, s += 3, d += 4) { d[0] = s[2]; d[1] = s[1]; d[2] = s[0]; }
             }
-            if (!cover.empty()) {
+            auto restore = [&](std::vector<uint8_t>& pixels, const std::vector<Rc>& regions) {
+                if (regions.empty()) return;
                 auto pit = clean.find(g.wid);
                 const bool have_prev = pit != clean.end() && pit->second.size() == o.px.size();
                 uint8_t fill[4] = {236, 236, 236, 255};
-                for (auto& rc : cover)
+                for (auto& rc : regions)
                     for (int r = rc.y0; r < rc.y1; ++r) {
-                        uint8_t* d = &o.px[(static_cast<size_t>(r) * pw + rc.x0) * 4];
+                        uint8_t* d = &pixels[(static_cast<size_t>(r) * pw + rc.x0) * 4];
                         const size_t n = static_cast<size_t>(rc.x1 - rc.x0) * 4;
                         if (have_prev) std::memcpy(d, &pit->second[(static_cast<size_t>(r) * pw + rc.x0) * 4], n);
                         else for (size_t i = 0; i < n; i += 4) std::memcpy(d + i, fill, 4);
                     }
-            }
-            if (settled) clean[g.wid] = o.px;
-            else if (auto ci = clean.find(g.wid); ci != clean.end() && ci->second.size() != o.px.size()) clean.erase(ci);
+            };
+            restore(o.px, cover);
+            if (settled) {
+                auto base = o.px;
+                restore(base, inline_popups);
+                clean[g.wid] = std::move(base);
+            } else if (auto ci = clean.find(g.wid); ci != clean.end() && ci->second.size() != o.px.size()) clean.erase(ci);
             prev_geom[g.wid] = geom;
             outs.push_back(std::move(o));
         }
@@ -1086,14 +1179,20 @@ void Streamer::queue(const std::string& ev) {
     in_cv_.notify_one();
 }
 
-void Streamer::queue_abs(int gx, int gy) {
+std::string Streamer::absolute_events(int gx, int gy) const {
     int sw, sh;
     { std::lock_guard<std::mutex> lk(mu_); sw = screen_w_; sh = screen_h_; }
+    if (sw < 2 || sh < 2) return {};
     gx = std::clamp(gx, 0, sw - 1);
     gy = std::clamp(gy, 0, sh - 1);
     long ax = static_cast<long>(gx) * 32767 / (sw - 1), ay = static_cast<long>(gy) * 32767 / (sh - 1);
-    queue("M{\"type\":\"abs\",\"data\":{\"axis\":\"x\",\"value\":" + std::to_string(ax) +
-          "}},{\"type\":\"abs\",\"data\":{\"axis\":\"y\",\"value\":" + std::to_string(ay) + "}}");
+    return "{\"type\":\"abs\",\"data\":{\"axis\":\"x\",\"value\":" + std::to_string(ax) +
+          "}},{\"type\":\"abs\",\"data\":{\"axis\":\"y\",\"value\":" + std::to_string(ay) + "}}";
+}
+
+void Streamer::queue_abs(int gx, int gy) {
+    auto events = absolute_events(gx, gy);
+    if (!events.empty()) queue("M" + events);
 }
 
 void Streamer::input_loop() {
@@ -1126,21 +1225,47 @@ bool Streamer::to_guest(uint32_t wid, double lx, double ly, int& gx, int& gy, Wi
 void Streamer::mouse_move(uint32_t wid, double lx, double ly) {
     if (arranging_.load()) return;
     int gx, gy;
-    if (to_guest(wid, lx, ly, gx, gy)) queue_abs(gx, gy);
+    if (mode_ == CaptureMode::Independent) {
+        target_input({Input::Move, wid, static_cast<int>(lx), static_cast<int>(ly)});
+    } else if (to_guest(wid, lx, ly, gx, gy)) queue_abs(gx, gy);
+}
+
+bool Streamer::system_overlay_at(const Win& window, int x, int y) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return std::any_of(wins_.begin(), wins_.end(),
+                       [&](const auto& entry) { return blocks_click(entry.second, window, x, y); });
 }
 
 void Streamer::mouse_button(uint32_t wid, double lx, double ly, int button, bool down) {
+    if (mode_ == CaptureMode::Independent) {
+        target_input({Input::Button, wid, static_cast<int>(lx), static_cast<int>(ly), button, down});
+        return;
+    }
     if (arranging_.load()) return;
     int gx, gy;
-    if (!to_guest(wid, lx, ly, gx, gy)) return;
+    Win window;
+    if (!to_guest(wid, lx, ly, gx, gy, &window) || (down && system_overlay_at(window, gx, gy))) return;
     queue_abs(gx, gy);
     queue(btn_ev(button == 1 ? "right" : button == 2 ? "middle" : "left", down));
 }
 
 void Streamer::scroll(uint32_t wid, double lx, double ly, double dy, double dx) {
+    if (mode_ == CaptureMode::Independent) {
+        bool vertical = std::abs(dy) >= std::abs(dx);
+        double movement = vertical ? dy : dx;
+        if (movement != 0) {
+            Input input{Input::Wheel, wid, static_cast<int>(lx), static_cast<int>(ly)};
+            input.code = vertical ? (movement > 0 ? "wheel-up" : "wheel-down")
+                                  : (movement > 0 ? "wheel-right" : "wheel-left");
+            input.count = static_cast<int>(std::clamp(std::abs(movement) * 3 + 0.5, 1., 30.));
+            target_input(std::move(input));
+        }
+        return;
+    }
     if (arranging_.load()) return;
     int gx, gy;
-    if (!to_guest(wid, lx, ly, gx, gy)) return;
+    Win window;
+    if (!to_guest(wid, lx, ly, gx, gy, &window) || system_overlay_at(window, gx, gy)) return;
     queue_abs(gx, gy);
     auto clicks = [](double d) { int n = static_cast<int>(std::abs(d) * 3 + 0.5); return n < 1 ? 1 : n; };
     if (std::abs(dy) >= std::abs(dx) && dy != 0) {
@@ -1152,76 +1277,153 @@ void Streamer::scroll(uint32_t wid, double lx, double ly, double dy, double dx) 
     }
 }
 
-void Streamer::key(const std::string& qcode, bool down) {
-    if (!qcode.empty()) queue(key_ev(qcode, down));
+void Streamer::key(uint32_t wid, const std::string& qcode, bool down) {
+    if (qcode.empty()) return;
+    if (mode_ == CaptureMode::Independent) target_input({Input::Key, wid, 0, 0, 0, down, qcode});
+    else queue(key_ev(qcode, down));
+}
+
+void Streamer::release_input() {
+    if (mode_ == CaptureMode::Independent) target_input({Input::Release});
+    else for (const char* q : {"meta_l", "meta_r", "ctrl", "ctrl_r", "shift", "shift_r", "alt", "alt_r"}) key(0, q, false);
+}
+
+void Streamer::dismiss_popup(uint32_t wid) {
+    if (mode_ == CaptureMode::Independent) target_input({Input::Dismiss, wid});
+    else {
+        key(wid, "esc", true);
+        key(wid, "esc", false);
+    }
 }
 
 void Streamer::focus(uint32_t wid) {
+    if (mode_ == CaptureMode::Independent) { target_input({Input::Focus, wid}); return; }
     Win g;
-    if (!lookup(wid, g) || g.layer != 0 || g.bundle.empty()) return;
-    // Bring the app to the front inside the runtime too, so its window is the live one.
+    if (!lookup(wid, g) || !g.is_toplevel() || g.bundle.empty() || g.is_setup_assistant()) return;
+    // Activate the existing app without sending a reopen event (which can replace its windows).
     int64_t t = now_ms();
     if (t - last_raise_ms_.load() < 300) return;
     last_raise_ms_.store(t);
-    std::string b = g.bundle;
-    std::thread([this, b] { quick("open -b " + sh_quote(b), nullptr, 15000); }).detach();
+    const std::string js = "ObjC.import('AppKit');var a=$.NSRunningApplication.runningApplicationWithProcessIdentifier(" +
+                           std::to_string(g.pid) + ");if(a&&!a.isNil()&&!a.active)a.activateWithOptions(0);";
+    std::thread([this, js] { quick("osascript -l JavaScript -e " + sh_quote(js), nullptr, 15000); }).detach();
 }
 
 void Streamer::close_window(uint32_t wid) {
+    if (mode_ == CaptureMode::Independent) { target_input({Input::Close, wid}); return; }
     Win g;
     if (!lookup(wid, g)) return;
-    // Focus the window in the runtime (click its title bar), then Command+W.
-    queue_abs(g.x + g.w / 2, g.y + 8);
-    queue(btn_ev("left", true));
-    queue(btn_ev("left", false));
+    // Focus the window in the runtime (click its title bar), then Command+W. Setup Assistant
+    // already has the guest's focus and has no title bar.
+    if (!g.is_setup_assistant()) {
+        queue_abs(g.x + g.w / 2, g.y + 8);
+        queue(btn_ev("left", true));
+        queue(btn_ev("left", false));
+    }
     queue(key_ev("meta_l", true));
     queue(key_ev("w", true));
     queue(key_ev("w", false));
     queue(key_ev("meta_l", false));
 }
 
-int Streamer::hit_test(uint32_t wid, int x, int y) {
-    Win g;
-    if (!lookup(wid, g) || g.layer != 0) return 0;
-    if ((x - g.min_x) * (x - g.min_x) + (y - g.min_y) * (y - g.min_y) <= 81) return 2;
-    if (y < 0 || y >= 52 || x < 80) return 0;   // title band; traffic lights excluded
+// Yellow or green traffic light under (x, y), in points; Content if neither.
+Streamer::Hit Streamer::traffic_light(uint32_t wid, const Win& g, int x, int y) {
     std::lock_guard<std::mutex> lk(frame_mu_);
     auto it = frames_.find(wid);
-    if (it == frames_.end()) return 0;
+    if (it == frames_.end() || g.w <= 0 || g.h <= 0) return Hit::Content;
     const Frame& f = it->second;
-    if (x >= f.w - 8 || y >= f.h) return 0;
+    const double k = double(f.w) / g.w;
+    const int cx = static_cast<int>(x * k), cy = static_cast<int>(y * double(f.h) / g.h), r = std::max(1, static_cast<int>(5 * k));
+    int yellow = 0, green = 0, total = 0;
+    for (int yy = cy - r; yy <= cy + r; ++yy)
+        for (int xx = cx - r; xx <= cx + r; ++xx) {
+            if (xx < 0 || yy < 0 || xx >= f.w || yy >= f.h) continue;
+            const uint8_t* q = &f.px[(static_cast<size_t>(yy) * f.w + xx) * 4];   // BGRA
+            ++total;
+            if (q[2] > 220 && q[1] > 150 && q[1] < 215 && q[0] < 110) ++yellow;
+            else if (q[2] < 130 && q[1] > 160 && q[0] < 130) ++green;
+        }
+    if (total && yellow * 3 >= total) return Hit::Minimize;
+    if (total && green * 3 >= total) return Hit::Zoom;
+    return Hit::Content;
+}
+
+Streamer::Hit Streamer::hit_test(uint32_t wid, int x, int y) {
+    Win g;
+    if (!lookup(wid, g) || !g.is_toplevel() || g.is_setup_assistant()) return Hit::Content;
+    const bool at_min = (x - g.min_x) * (x - g.min_x) + (y - g.min_y) * (y - g.min_y) <= 81;
+    if (at_min && !g.independent) return Hit::Minimize;
+    const double scale = g.independent ? 1.0 : scale_.load();
+    if (x < 0 || y < 0 || y >= 52 * scale) return Hit::Content;
+    if (x < 80 * scale) {
+        // The traffic lights. Independent frames are told apart by the colour under the pointer
+        // (Tahoe moved the buttons), so yellow and green act on the Linux window.
+        if (g.independent) {
+            if (Hit b = traffic_light(wid, g, x, y); b != Hit::Content) return b;
+            if (at_min) return Hit::Minimize;
+        }
+        return Hit::Chrome;
+    }
+    std::lock_guard<std::mutex> lk(frame_mu_);
+    auto it = frames_.find(wid);
+    if (it == frames_.end()) return Hit::Chrome;
+    const Frame& f = it->second;
+    if (g.independent && g.w > 0 && g.h > 0) {
+        x = static_cast<int>(x * double(f.w) / g.w);
+        y = static_cast<int>(y * double(f.h) / g.h);
+    }
+    if (x >= f.w - 8 || y >= f.h) return Hit::Chrome;
+    // Always give the compositor a grab area along the top edge, even on textured title bars.
+    if (y < 10 * scale) return Hit::Drag;
     auto at = [&](int xx, int yy) { return &f.px[(static_cast<size_t>(yy) * f.w + xx) * 4]; };
     auto diff = [](const uint8_t* a, const uint8_t* b) {
         return std::max(std::abs(a[0] - b[0]), std::max(std::abs(a[1] - b[1]), std::abs(a[2] - b[2])));
     };
-    // Smooth around the point (no icon, glyph or outline edges): plain title bar.
+    // Like a real Mac app, only the empty bar is a grab handle: the compositor starts a move on
+    // press, so a button or field taken for empty bar loses its click. Distances are in points.
+    const double k = g.independent && g.w > 0 ? double(f.w) / g.w : scale;
+    auto pt = [&](int v) { return std::max(1, static_cast<int>(v * k + 0.5)); };
+    // 1. No icon, glyph or outline edge in a wide patch, else at most the window's title text.
     bool smooth = true;
-    for (int dy = -5; dy <= 5 && smooth; ++dy) {
+    for (int dy = -pt(6); dy <= pt(6) && smooth; ++dy) {
         int yy = y + dy;
         if (yy < 0 || yy + 1 >= f.h) continue;
-        for (int dx = -7; dx <= 7; ++dx) {
+        for (int dx = -pt(14); dx <= pt(14); ++dx) {
             int xx = x + dx;
             if (xx < 0 || xx + 1 >= f.w) continue;
             if (diff(at(xx, yy), at(xx + 1, yy)) > 8 || diff(at(xx, yy), at(xx, yy + 1)) > 8) { smooth = false; break; }
         }
     }
-    if (smooth) return 1;
-    // The window's title: grey anti-aliased text on a mostly plain bar.
     const uint8_t* c = at(x, y);
-    int plain = 0, total = 0;
-    for (int dy = -5; dy <= 5; ++dy) {
-        int yy = y + dy;
-        if (yy < 0 || yy >= f.h) continue;
-        for (int dx = -7; dx <= 7; ++dx) {
-            int xx = x + dx;
-            if (xx < 0 || xx >= f.w) continue;
-            const uint8_t* q = at(xx, yy);
-            ++total;
-            if (diff(q, c) <= 6) { ++plain; continue; }
-            if (!(std::abs(q[0] - q[1]) <= 10 && std::abs(q[1] - q[2]) <= 10)) return 0;
+    if (!smooth) {
+        // The window's title: grey anti-aliased text on a mostly plain bar.
+        int plain = 0, total = 0;
+        for (int dy = -pt(5); dy <= pt(5); ++dy) {
+            int yy = y + dy;
+            if (yy < 0 || yy >= f.h) continue;
+            for (int dx = -pt(7); dx <= pt(7); ++dx) {
+                int xx = x + dx;
+                if (xx < 0 || xx >= f.w) continue;
+                const uint8_t* q = at(xx, yy);
+                ++total;
+                if (diff(q, c) <= 6) { ++plain; continue; }
+                if (!(std::abs(q[0] - q[1]) <= 10 && std::abs(q[1] - q[2]) <= 10)) return Hit::Chrome;
+            }
         }
+        if (!total || plain * 2 < total) return Hit::Chrome;
     }
-    return (total && plain * 2 >= total) ? 1 : 0;
+    // 2. Not inside a closed shape: a field or pill (Safari's address bar, Freeform's search)
+    // has a fill that differs from the bar both above and below the point within the band,
+    // often behind an outline too faint for the edge test. Rows above 3 pt are the window's
+    // rim. A sidebar's top differs only above (it runs on down), so it stays a grab handle.
+    auto differs = [&](int y0, int y1) {
+        for (int yy = std::max(pt(3), y0); yy < std::min(f.h, y1); ++yy)
+            for (int xx = std::max(0, x - pt(2)); xx <= std::min(f.w - 1, x + pt(2)); ++xx)
+                if (diff(at(xx, yy), c) > 6) return true;
+        return false;
+    };
+    if (differs(0, y) && differs(y, pt(64))) return Hit::Chrome;
+    return Hit::Drag;
 }
 
 } // namespace lsm::lnx

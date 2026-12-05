@@ -5,6 +5,8 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <cmath>
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
@@ -19,6 +21,9 @@ volatile std::sig_atomic_t g_stop = 0;
 void on_signal(int) { g_stop = 1; }
 // Tiling mode: windows smaller than this (runtime points) start floating.
 constexpr int kTileMinW = 480, kTileMinH = 320;
+// Linux-side resizes: how often macOS gets the new size while an edge is dragged, and how long
+// after the last change the drag counts as over.
+constexpr int64_t kResizeEveryMs = 40, kResizeSettleMs = 700;
 }
 
 static void hypr_dispatch(const std::string& addr, const std::string& what);
@@ -109,11 +114,7 @@ SdlPresenter::~SdlPresenter() {
     tile_cv_.notify_all();
     if (int fd = events_fd_.exchange(-1); fd >= 0) { shutdown(fd, SHUT_RDWR); close(fd); }
     for (auto* t : {&tile_t_, &events_t_}) if (t->joinable()) t->join();
-    for (auto& [wid, h] : wins_) {
-        if (h.tex) SDL_DestroyTexture(h.tex);
-        if (h.ren) SDL_DestroyRenderer(h.ren);
-        if (h.win) SDL_DestroyWindow(h.win);
-    }
+    while (!wins_.empty()) do_destroy(wins_.begin()->first);
     SDL_Quit();
 }
 
@@ -143,9 +144,13 @@ void SdlPresenter::push(Op&& op) {
     {
         std::lock_guard<std::mutex> lk(q_mu_);
         // A newer frame for the same window replaces one not shown yet.
-        if (op.kind == Op::Present)
-            for (auto& o : q_)
-                if (o.kind == Op::Present && o.wid == op.wid) { o = std::move(op); goto wake; }
+        if (op.kind == Op::Present) {
+            for (auto it = q_.rbegin(); it != q_.rend(); ++it) {
+                if ((it->kind == Op::Destroy && it->wid == op.wid) ||
+                    (it->kind == Op::Upsert && it->g.wid == op.wid)) break;
+                if (it->kind == Op::Present && it->wid == op.wid) { *it = std::move(op); goto wake; }
+            }
+        }
         q_.push_back(std::move(op));
     }
 wake:
@@ -168,12 +173,14 @@ void SdlPresenter::apply(Op& op) {
     switch (op.kind) {
         case Op::Upsert: do_upsert(op.g, op.scale); break;
         case Op::Destroy: do_destroy(op.wid); break;
-        case Op::Present: do_present(op.wid, op.w, op.h, op.px); break;
+        case Op::Present: do_present(op.wid, op.w, op.h, std::move(op.px)); break;
         case Op::Addr:
             if (auto it = wins_.find(op.wid); it != wins_.end()) {
                 it->second.hypr_addr = op.text;
                 it->second.addr_pending = false;
-                SDL_SetWindowTitle(it->second.win, (it->second.g.owner.empty() ? "macOS" : it->second.g.owner).c_str());
+                const auto& g = it->second.g;
+                SDL_SetWindowTitle(it->second.win, !g.title.empty() ? g.title.c_str() :
+                                   (g.owner.empty() ? "macOS" : g.owner.c_str()));
                 if (tiling_ && !op.text.empty()) {
                     {
                         std::lock_guard<std::mutex> lk(tile_mu_);
@@ -195,7 +202,7 @@ void SdlPresenter::apply(Op& op) {
             if (auto it = wins_.find(op.wid); it != wins_.end() && it->second.tiled == static_cast<bool>(op.w)) {
                 HostWin& hw = it->second;
                 hw.tiled = !op.w;
-                if (!hw.tiled && hw.tw && hw.th) {
+                if (!hw.g.independent && !hw.tiled && hw.tw && hw.th) {
                     std::string addr = hw.hypr_addr;
                     int w = hw.tw, h = hw.th;
                     std::thread([addr, w, h] { hypr_dispatch(addr, hypr_resize(w, h)); }).detach();
@@ -213,168 +220,260 @@ SDL_HitTestResult SdlPresenter::hit_cb(SDL_Window* win, const SDL_Point* pt, voi
     auto* self = static_cast<SdlPresenter*>(data);
     if (!self->streamer_) return SDL_HITTEST_NORMAL;
     uint32_t wid = self->wid_of(SDL_GetWindowID(win));
-    return self->streamer_->hit_test(wid, pt->x, pt->y) == 1 ? SDL_HITTEST_DRAGGABLE : SDL_HITTEST_NORMAL;
+    if (self->modal_target(wid) != wid || (self->chrome_press_ && self->chrome_press_->wid == wid))
+        return SDL_HITTEST_NORMAL;
+    const auto it = self->wins_.find(wid);
+    if (it != self->wins_.end() && it->second.g.independent && it->second.g.normal() && !it->second.tiled &&
+        !it->second.g.is_setup_assistant()) {
+        // These are Linux resize handles. The resulting configure, not this drag, goes to macOS.
+        int w = 0, h = 0;
+        auto& edge = it->second.edge;
+        edge = SDL_HITTEST_NORMAL;
+        if (SDL_GetWindowSize(win, &w, &h) && w > 12 && h > 12) {
+            const bool left = pt->x < 6, right = pt->x >= w - 6;
+            const bool top = pt->y < 6, bottom = pt->y >= h - 6;
+            if (top) return edge = left ? SDL_HITTEST_RESIZE_TOPLEFT : right ? SDL_HITTEST_RESIZE_TOPRIGHT : SDL_HITTEST_RESIZE_TOP;
+            if (bottom) return edge = left ? SDL_HITTEST_RESIZE_BOTTOMLEFT : right ? SDL_HITTEST_RESIZE_BOTTOMRIGHT : SDL_HITTEST_RESIZE_BOTTOM;
+            if (left) return edge = SDL_HITTEST_RESIZE_LEFT;
+            if (right) return edge = SDL_HITTEST_RESIZE_RIGHT;
+        }
+    }
+    double x = pt->x, y = pt->y;
+    if (!self->logical_point(wid, x, y)) return SDL_HITTEST_NORMAL;
+    return self->streamer_->hit_test(wid, static_cast<int>(x), static_cast<int>(y)) == Streamer::Hit::Drag
+        ? SDL_HITTEST_DRAGGABLE : SDL_HITTEST_NORMAL;
 }
 
 void SdlPresenter::do_upsert(const GuestWindow& g, double scale) {
     int w = std::max(1, static_cast<int>(g.w * scale)), h = std::max(1, static_cast<int>(g.h * scale));
     auto it = wins_.find(g.wid);
-    // Menus, popovers and panels hang off the app's window as xdg-popups (placed relative to it);
-    // a parent that isn't on screen yet can't take one, so those start as their own window.
     auto par = g.parent ? wins_.find(g.parent) : wins_.end();
-    bool want_popup = g.layer != 0 && par != wins_.end() && !par->second.popup && par->second.shown;
-    if (it != wins_.end() && it->second.popup != want_popup) { do_destroy(g.wid); it = wins_.end(); }
+    const bool ready = par != wins_.end() && par->second.shown;
+    const uint32_t inline_root = ready && show_inline(g, par->second.g, inline_modals_)
+        ? (par->second.inline_root ? par->second.inline_root : g.parent) : 0;
+    const bool want_popup = g.independent
+        ? g.kind == WindowKind::Menu || g.kind == WindowKind::Suggestion || g.kind == WindowKind::Tooltip
+        : !g.is_toplevel() && ready && !par->second.popup;
+    if (g.independent && (g.parent || want_popup) && !ready) {
+        Op next;
+        next.g = g;
+        next.scale = scale;
+        pending_windows_[g.wid] = std::move(next);
+        return;
+    }
+    const uint32_t parent = g.independent || want_popup ? g.parent : 0;
+    if (it != wins_.end() && (it->second.popup != want_popup || it->second.parent != parent ||
+                            it->second.inline_root != inline_root || it->second.g.kind != g.kind ||
+                            it->second.g.modal != g.modal)) {
+        do_destroy(g.wid);
+        it = wins_.end();
+    }
+    pending_windows_.erase(g.wid);
+    auto title = !g.title.empty() ? g.title : (g.owner.empty() ? "macOS" : g.owner);
     if (it != wins_.end()) {
         HostWin& hw = it->second;
-        hw.g = g;
-        hw.scale = scale;
-        if (!hw.tiled) resize(hw, w, h);
-        if (hw.popup) {
-            const GuestWindow& p = wins_[hw.parent].g;
-            SDL_SetWindowPosition(hw.win, static_cast<int>((g.x - p.x) * scale), static_cast<int>((g.y - p.y) * scale));
+        if (inline_root) {
+            const bool dirty = hw.g.x != g.x || hw.g.y != g.y || hw.g.w != g.w || hw.g.h != g.h || hw.g.z != g.z;
+            hw.g = g;
+            if (dirty) redraw(wins_.at(inline_root));
+            return;
         }
+        if (hw.g.title != g.title && !hw.addr_pending) SDL_SetWindowTitle(hw.win, title.c_str());
+        hw.scale = scale;
+        if ((!g.independent && !hw.tiled) || (g.independent && !g.normal() && (hw.g.w != g.w || hw.g.h != g.h))) resize(hw, w, h);
+        if (hw.popup) {
+            const auto [x, y] = popup_position(par->second, g, scale);
+            if (hw.popup_x != x || hw.popup_y != y) SDL_SetWindowPosition(hw.win, x, y);
+            hw.popup_x = x;
+            hw.popup_y = y;
+        }
+        hw.g = g;
         return;
     }
     HostWin hw;
     hw.g = g;
+    hw.parent = parent;
+    hw.inline_root = inline_root;
+    hw.popup = want_popup;
     hw.scale = scale;
-    std::string title = g.owner.empty() ? "macOS" : g.owner;
+    if (inline_root) {
+        hw.shown = true;
+        wins_[g.wid] = hw;
+        attach_pending_children(g.wid);
+        return;
+    }
     if (tiling_ && !want_popup) {
         // Hyprland's rules see the first title only: small windows (Calculator, About boxes,
-        // alerts) start floating; the rest tile. The title doubles as the address lookup token.
-        hw.tiled = g.w >= kTileMinW && g.h >= kTileMinH;
+        // alerts), modal panels and the system setup dialog start floating.
+        hw.tiled = g.normal() && !g.is_setup_assistant() && g.w >= kTileMinW && g.h >= kTileMinH;
         title = std::string(hw.tiled ? "lsm-tile-" : "lsm-float-") + std::to_string(g.wid) + "-" + std::to_string(getpid());
     }
     if (want_popup) {
-        const GuestWindow& p = wins_[g.parent].g;
-        hw.popup = true;
-        hw.parent = g.parent;
-        hw.win = SDL_CreatePopupWindow(wins_[g.parent].win, static_cast<int>((g.x - p.x) * scale),
-                                       static_cast<int>((g.y - p.y) * scale), w, h,
-                                       SDL_WINDOW_POPUP_MENU | SDL_WINDOW_TRANSPARENT | SDL_WINDOW_HIDDEN);
+        std::tie(hw.popup_x, hw.popup_y) = popup_position(par->second, g, scale);
+        auto flags = SDL_WINDOW_TRANSPARENT | SDL_WINDOW_HIDDEN;
+        if (g.independent) flags |= SDL_WINDOW_HIGH_PIXEL_DENSITY;
+        if (g.kind == WindowKind::Tooltip) flags |= SDL_WINDOW_TOOLTIP;
+        else flags |= SDL_WINDOW_POPUP_MENU;
+        if (g.kind == WindowKind::Suggestion) flags |= SDL_WINDOW_NOT_FOCUSABLE;
+        SDL_Window* anchor = par->second.inline_root ? wins_.at(par->second.inline_root).win : par->second.win;
+        hw.win = SDL_CreatePopupWindow(anchor, hw.popup_x, hw.popup_y, w, h, flags);
     } else {
-        hw.win = SDL_CreateWindow(title.c_str(), w, h, SDL_WINDOW_BORDERLESS | SDL_WINDOW_TRANSPARENT | SDL_WINDOW_HIDDEN | SDL_WINDOW_RESIZABLE);
+        auto flags = SDL_WINDOW_BORDERLESS | SDL_WINDOW_TRANSPARENT | SDL_WINDOW_HIDDEN;
+        if (g.independent) flags |= SDL_WINDOW_HIGH_PIXEL_DENSITY;
+        if (g.kind == WindowKind::Window) flags |= SDL_WINDOW_RESIZABLE;
+        hw.win = SDL_CreateWindow(title.c_str(), w, h, flags);
+        if (hw.win && parent && (!SDL_SetWindowParent(hw.win, par->second.inline_root
+                                                     ? wins_.at(par->second.inline_root).win : par->second.win) ||
+                                 (g.modal && !SDL_SetWindowModal(hw.win, true)))) {
+            // Some compositors do not support native modality. The guest still
+            // blocks the parent, so keep the separate dialog usable.
+            log_line("sdl", std::string("attach dialog: ") + SDL_GetError());
+        }
     }
     if (!hw.win) { log_line("sdl", std::string("window: ") + SDL_GetError()); return; }
     hw.ren = SDL_CreateRenderer(hw.win, nullptr);
     if (!hw.ren) { log_line("sdl", std::string("renderer: ") + SDL_GetError()); SDL_DestroyWindow(hw.win); return; }
     SDL_SetRenderVSync(hw.ren, 0);
-    if (!hw.popup) SDL_SetWindowHitTest(hw.win, &SdlPresenter::hit_cb, this);
+    if (!hw.popup && g.kind == WindowKind::Window) SDL_SetWindowHitTest(hw.win, &SdlPresenter::hit_cb, this);
     by_sdl_[SDL_GetWindowID(hw.win)] = g.wid;
     wins_[g.wid] = hw;
 }
 
+void SdlPresenter::attach_pending_children(uint32_t wid) {
+    std::vector<uint32_t> ready;
+    for (auto& [id, op] : pending_windows_) if (op.g.parent == wid) ready.push_back(id);
+    for (uint32_t id : ready) {
+        auto next = pending_windows_.extract(id);
+        if (next.empty()) continue;
+        do_upsert(next.mapped().g, next.mapped().scale);
+        auto frame = pending_frames_.extract(id);
+        if (!frame.empty()) do_present(id, frame.mapped().w, frame.mapped().h, std::move(frame.mapped().px));
+    }
+}
+
 void SdlPresenter::do_destroy(uint32_t wid) {
+    pending_windows_.erase(wid);
+    pending_frames_.erase(wid);
+    // SDL destroys attached windows with their parent. Drop our references first.
+    std::vector<uint32_t> kids;
+    for (auto& [k, h] : wins_) if (h.parent == wid) kids.push_back(k);
+    for (auto& [k, op] : pending_windows_) if (op.g.parent == wid) kids.push_back(k);
+    for (uint32_t k : kids) do_destroy(k);
     auto it = wins_.find(wid);
     if (it == wins_.end()) return;
-    // Popups die with their parent: drop ours first.
-    std::vector<uint32_t> kids;
-    for (auto& [k, h] : wins_) if (h.popup && h.parent == wid) kids.push_back(k);
-    for (uint32_t k : kids) do_destroy(k);
-    it = wins_.find(wid);
     HostWin& h = it->second;
+    const auto inline_root = h.inline_root;
     if (tiling_ && !h.hypr_addr.empty()) {
         std::lock_guard<std::mutex> lk(tile_mu_);
         tiled_addrs_.erase(h.hypr_addr);
     }
-    by_sdl_.erase(SDL_GetWindowID(h.win));
+    if (h.win) by_sdl_.erase(SDL_GetWindowID(h.win));
     if (h.tex) SDL_DestroyTexture(h.tex);
     if (h.ren) SDL_DestroyRenderer(h.ren);
-    SDL_DestroyWindow(h.win);
+    if (h.win) SDL_DestroyWindow(h.win);
     if (pointer_win_ == wid) pointer_win_ = 0;
+    if (chrome_press_ && chrome_press_->wid == wid) chrome_press_.reset();
     wins_.erase(it);
-}
-
-void SdlPresenter::do_present(uint32_t wid, int w, int h, const std::vector<uint8_t>& px) {
-    auto it = wins_.find(wid);
-    if (it == wins_.end()) return;
-    HostWin& hw = it->second;
-    if (!hw.tex || hw.tw != w || hw.th != h) {
-        if (hw.tex) SDL_DestroyTexture(hw.tex);
-        // BGRA bytes in memory = ARGB8888 on little-endian.
-        hw.tex = SDL_CreateTexture(hw.ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, w, h);
-        if (!hw.tex) return;
-        SDL_SetTextureBlendMode(hw.tex, SDL_BLENDMODE_NONE);   // already premultiplied
-        hw.tw = w; hw.th = h;
-        if (!hw.tiled) resize(hw, w, h);
-    }
-    SDL_UpdateTexture(hw.tex, nullptr, px.data(), w * 4);
-    redraw(hw);
-    if (!hw.shown) {
-        // Shown on its first frame, so nothing appears empty.
-        SDL_ShowWindow(hw.win);
-        hw.shown = true;
-        if (!hw.popup) {
-            SDL_RaiseWindow(hw.win);
-            if (hw.tiled) find_addr(hw, false);
-            else place(hw);
-        }
-    }
+    if (auto root = wins_.find(inline_root); root != wins_.end()) redraw(root->second);
 }
 
 void SdlPresenter::redraw(HostWin& hw) {
     if (!hw.tex) return;
     SDL_SetRenderDrawColor(hw.ren, 0, 0, 0, 0);
     SDL_RenderClear(hw.ren);
-    // 1:1, never stretched: input maps window pixels straight to the runtime's.
     SDL_FRect dst{0, 0, static_cast<float>(hw.tw), static_cast<float>(hw.th)};
+    if (hw.g.independent) {
+        dst = viewport(hw);
+        int w = 0, h = 0, pw = 0, ph = 0;
+        if (!SDL_GetWindowSize(hw.win, &w, &h) || w < 1 || h < 1 ||
+            !SDL_GetRenderOutputSize(hw.ren, &pw, &ph)) return;
+        const float sx = float(pw) / w, sy = float(ph) / h;
+        dst = {dst.x * sx, dst.y * sy, dst.w * sx, dst.h * sy};
+    }
     SDL_RenderTexture(hw.ren, hw.tex, nullptr, &dst);
+    if (hw.g.independent) {
+        std::vector<const HostWin*> layers;
+        for (const auto& [id, layer] : wins_)
+            if (layer.inline_root == hw.g.wid && layer.tex &&
+                layer.frame_w == layer.g.w && layer.frame_h == layer.g.h) layers.push_back(&layer);
+        std::sort(layers.begin(), layers.end(), [](const HostWin* a, const HostWin* b) { return a->g.z < b->g.z; });
+        const double sx = dst.w / hw.g.w, sy = dst.h / hw.g.h;
+        for (const HostWin* layer : layers) {
+            const auto rect = inline_rect(*layer);
+            const SDL_FRect bounds{float(dst.x + rect.x * sx), float(dst.y + rect.y * sy),
+                                   float(rect.w * sx), float(rect.h * sy)};
+            SDL_RenderTexture(hw.ren, layer->tex, nullptr, &bounds);
+        }
+    }
     SDL_RenderPresent(hw.ren);
 }
 
-// Hyprland ignores a client's own resize of a floating window and has no client-side placement,
-// so both go through hyprctl, by the window's address. The address is found once, by giving the
+void SdlPresenter::do_present(uint32_t wid, int w, int h, std::vector<uint8_t>&& px) {
+    auto it = wins_.find(wid);
+    if (it == wins_.end()) {
+        if (pending_windows_.contains(wid)) {
+            Op frame;
+            frame.w = w; frame.h = h; frame.px = std::move(px);
+            pending_frames_[wid] = std::move(frame);
+        }
+        return;
+    }
+    HostWin& hw = it->second;
+    if (hw.dismissed) return;
+    HostWin& root = hw.inline_root ? wins_.at(hw.inline_root) : hw;
+    if (!hw.tex || hw.tw != w || hw.th != h) {
+        if (hw.tex) SDL_DestroyTexture(hw.tex);
+        // BGRA bytes in memory = ARGB8888 on little-endian.
+        hw.tex = SDL_CreateTexture(root.ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, w, h);
+        if (!hw.tex) return;
+        SDL_SetTextureBlendMode(hw.tex, hw.inline_root ? SDL_BLENDMODE_BLEND_PREMULTIPLIED : SDL_BLENDMODE_NONE);
+        hw.tw = w; hw.th = h;
+        if (!hw.g.independent && !hw.tiled) resize(hw, w, h);
+    }
+    SDL_UpdateTexture(hw.tex, nullptr, px.data(), w * 4);
+    if (hw.g.w > 0) {
+        // A frame that fits the window gives its pixels per point (1, or 2 on a HiDPI runtime).
+        const double d = double(w) / hw.g.w;
+        if (d >= 0.98 && std::abs(d - std::round(d)) < 0.02) hw.density = std::round(d);
+    }
+    hw.frame_w = hw.g.w;
+    hw.frame_h = hw.g.h;
+    if (!hw.shown) {
+        // Wayland won't map an xdg_surface until a buffer is committed after show/configure,
+        // so show first, present immediately, and re-present on EXPOSED if configure lands later.
+        if (!SDL_ShowWindow(hw.win)) {
+            log_line("sdl", std::string("show window: ") + SDL_GetError());
+            return;
+        }
+        hw.shown = true;
+        redraw(hw);
+        if (!hw.popup) {
+            if (!hw.g.independent) SDL_RaiseWindow(hw.win);
+            if (!hw.g.independent || tiling_) find_addr(hw);
+        }
+        attach_pending_children(wid);
+    } else {
+        redraw(root);
+    }
+}
+
+// Hyprland ignores a client's own resize of a floating window, so sizing goes through hyprctl,
+// by the window's address. The address is found once, by giving the
 // window a unique title for a moment; the lookup runs off the main thread, which has to keep
 // handling Wayland events for the window to map at all.
 static void hypr_dispatch(const std::string& addr, const std::string& what) {
     run({"hyprctl", "dispatch", what.substr(0, what.size() - 2) + ", window = \"address:" + addr + "\" })"}, nullptr, 5000);
 }
 
-static std::string hypr_move(int x, int y) {
-    return "hl.dsp.window.move({ x = " + std::to_string(x) + ", y = " + std::to_string(y) + " })";
-}
-
 static std::string hypr_resize(int w, int h) {
     return "hl.dsp.window.resize({ x = " + std::to_string(w) + ", y = " + std::to_string(h) + " })";
 }
 
-// Where a window goes: where it is inside macOS (the runtime's screen is the host area plus the
-// hidden menu bar), kept inside the area.
-static void target_pos(const HostArea& a, const GuestWindow& g, int w, int h, int& x, int& y) {
-    x = a.x + g.x;
-    y = a.y + g.y - kMenuBarPt;
-    x = std::max(a.x, std::min(x, a.x + a.w - w));
-    y = std::max(a.y, std::min(y, a.y + a.h - h));
-}
-
-void SdlPresenter::place(HostWin& hw) {
-    if (hw.popup || !std::getenv("HYPRLAND_INSTANCE_SIGNATURE") || hw.addr_pending) return;
-    int w = 0, h = 0;
-    SDL_GetWindowSize(hw.win, &w, &h);
-    w = hw.tw ? hw.tw : w;
-    h = hw.th ? hw.th : h;
-    int x = 0, y = 0;
-    const bool move = area_.ok;
-    if (move) target_pos(area_, hw.g, w, h, x, y);
-    if (!hw.hypr_addr.empty()) {
-        std::string addr = hw.hypr_addr;
-        std::thread([addr, move, x, y, w, h] {
-            hypr_dispatch(addr, hypr_resize(w, h));
-            if (move) hypr_dispatch(addr, hypr_move(x, y));
-        }).detach();
-        return;
-    }
-    find_addr(hw, true);
-}
-
 // The window's Hyprland address, found by a unique title (the lookup runs off the main thread,
-// which has to keep handling Wayland events for the window to map at all). Floating windows
-// are then sized and placed like their macOS window.
-void SdlPresenter::find_addr(HostWin& hw, bool then_place) {
+// which has to keep handling Wayland events for the window to map at all). Hyprland places
+// each window on its own workspace regardless of where the source sits in macOS.
+void SdlPresenter::find_addr(HostWin& hw) {
     if (hw.addr_pending || !hw.hypr_addr.empty() || !std::getenv("HYPRLAND_INSTANCE_SIGNATURE")) return;
-    int w = hw.tw, h = hw.th, x = 0, y = 0;
-    const bool move = then_place && area_.ok;
-    if (move) target_pos(area_, hw.g, w, h, x, y);
     hw.addr_pending = true;
     const uint32_t wid = hw.g.wid;
     std::string token = SDL_GetWindowTitle(hw.win);
@@ -382,7 +481,7 @@ void SdlPresenter::find_addr(HostWin& hw, bool then_place) {
         token = "lsm-window-" + std::to_string(wid) + "-" + std::to_string(getpid());
         SDL_SetWindowTitle(hw.win, token.c_str());
     }
-    std::thread([this, wid, token, then_place, move, x, y, w, h] {
+    std::thread([this, wid, token] {
         std::string addr;
         for (int i = 0; i < 60 && addr.empty(); ++i) {
             std::string out;
@@ -395,9 +494,6 @@ void SdlPresenter::find_addr(HostWin& hw, bool then_place) {
         }
         if (addr.empty()) {
             log_line("sdl", "Hyprland didn't list window " + std::to_string(wid) + "; it stays where Hyprland put it");
-        } else if (then_place) {
-            hypr_dispatch(addr, hypr_resize(w, h));
-            if (move) hypr_dispatch(addr, hypr_move(x, y));
         }
         Op o;
         o.kind = Op::Addr;
@@ -587,6 +683,7 @@ void SdlPresenter::tile_sync() {
             tiles.push_back({wid, static_cast<int>((x - ox) / sc), static_cast<int>((y - oy) / sc) + kMenuBarPt,
                              static_cast<int>(w / sc), static_cast<int>(h / sc)});
         }
+        if (streamer_->mode() == CaptureMode::Independent) continue;
         streamer_->set_layout(std::move(hidden), std::move(tiled));
         for (const Tile& t : tiles) streamer_->arrange(t.wid, t.x, t.y, t.w, t.h);
         for (uint32_t wid : floats) streamer_->arrange_float(wid);
@@ -598,58 +695,241 @@ uint32_t SdlPresenter::wid_of(SDL_WindowID id) const {
     return it == by_sdl_.end() ? 0 : it->second;
 }
 
+SDL_FRect SdlPresenter::viewport(const HostWin& hw) {
+    int w = 0, h = 0;
+    SDL_GetWindowSize(hw.win, &w, &h);
+    if (hw.tw <= 0 || hw.th <= 0 || w <= 0 || h <= 0) return {};
+    if (hw.resized_ms) {
+        // The user is dragging a Linux edge and macOS follows a few frames behind. Keep the last
+        // frame at its own size, against the edges that stay put, like a native window that
+        // hasn't redrawn yet. Centring or scaling it would make the content slide and pulse.
+        const float dw = float(hw.tw / hw.density), dh = float(hw.th / hw.density);
+        const bool left = hw.edge == SDL_HITTEST_RESIZE_LEFT || hw.edge == SDL_HITTEST_RESIZE_TOPLEFT ||
+                          hw.edge == SDL_HITTEST_RESIZE_BOTTOMLEFT;
+        const bool top = hw.edge == SDL_HITTEST_RESIZE_TOP || hw.edge == SDL_HITTEST_RESIZE_TOPLEFT ||
+                         hw.edge == SDL_HITTEST_RESIZE_TOPRIGHT;
+        return {left ? w - dw : 0, top ? h - dh : 0, dw, dh};
+    }
+    // Keep an undistorted image while the guest catches up, or if macOS enforces a minimum.
+    const float scale = std::min(float(w) / hw.tw, float(h) / hw.th);
+    const float dw = hw.tw * scale, dh = hw.th * scale;
+    return {(w - dw) / 2, (h - dh) / 2, dw, dh};
+}
+
+bool SdlPresenter::logical_point(uint32_t wid, double& x, double& y) const {
+    const auto it = wins_.find(wid);
+    if (it == wins_.end()) return false;
+    const auto& hw = it->second;
+    if (!hw.g.independent) return true;
+    if (hw.frame_w != hw.g.w || hw.frame_h != hw.g.h) return false;
+    const SDL_FRect dst = viewport(hw);
+    if (dst.w <= 0 || dst.h <= 0) return false;
+    const bool inside = x >= dst.x && y >= dst.y && x < dst.x + dst.w && y < dst.y + dst.h;
+    x = (x - dst.x) * hw.g.w / dst.w;
+    y = (y - dst.y) * hw.g.h / dst.h;
+    return inside;
+}
+
+InlineRect SdlPresenter::inline_rect(const HostWin& hw) const {
+    if (!hw.inline_root) return {0, 0, double(hw.g.w), double(hw.g.h)};
+    const auto& parent = wins_.at(hw.parent);
+    return inline_bounds(wins_.at(hw.inline_root).g, parent.g, inline_rect(parent), hw.g);
+}
+
+std::pair<int, int> SdlPresenter::popup_position(const HostWin& parent, const GuestWindow& popup, double scale) const {
+    double x = popup.x - parent.g.x, y = popup.y - parent.g.y;
+    if (parent.inline_root) {
+        const auto& root = wins_.at(parent.inline_root);
+        const auto anchor = inline_rect(parent);
+        const auto dst = viewport(root);
+        x = dst.x + (anchor.x + x * anchor.w / parent.g.w) * dst.w / root.g.w;
+        y = dst.y + (anchor.y + y * anchor.h / parent.g.h) * dst.h / root.g.h;
+    } else {
+        x *= scale;
+        y *= scale;
+    }
+    return {static_cast<int>(x), static_cast<int>(y)};
+}
+
+uint32_t SdlPresenter::modal_target(uint32_t wid) const {
+    if (!wid) return 0;
+    uint32_t target = wid;
+    int front = -1;
+    for (const auto& [id, hw] : wins_) {
+        if (hw.inline_root != wid || !hw.g.modal || hw.g.z < front) continue;
+        front = hw.g.z;
+        target = id;
+    }
+    return target;
+}
+
+bool SdlPresenter::pointer_target(uint32_t& wid, double& x, double& y) const {
+    const bool inside = logical_point(wid, x, y);
+    const auto target = modal_target(wid);
+    if (target == wid) return inside;
+    wid = target;
+    const auto& layer = wins_.at(wid);
+    if (inside && layer.tex && layer.frame_w == layer.g.w && layer.frame_h == layer.g.h &&
+        inline_rect(layer).to_local(layer.g, x, y)) return true;
+    x = y = -1;
+    return false;
+}
+
+void SdlPresenter::flush_resizes() {
+    const auto now = now_ms();
+    for (auto& [wid, hw] : wins_) {
+        if (hw.resized_ms && now - hw.resized_ms > kResizeSettleMs) {
+            // Done dragging. If macOS kept a size of its own (a minimum), fit it again.
+            hw.resized_ms = 0;
+            hw.edge = SDL_HITTEST_NORMAL;
+            redraw(hw);
+        }
+        if (!hw.resize_at || hw.resize_at > now) continue;
+        hw.resize_at = 0;
+        int w = 0, h = 0;
+        if (!SDL_GetWindowSize(hw.win, &w, &h) || w < 1 || h < 1 ||
+            (hw.requested_w == w && hw.requested_h == h)) continue;
+        hw.requested_w = w;
+        hw.requested_h = h;
+        if (w != hw.g.w || h != hw.g.h) streamer_->resize_window(wid, w, h);
+    }
+}
+
+void SdlPresenter::dismiss_outside(uint32_t wid) {
+    if (streamer_->mode() != CaptureMode::Independent) return;
+    for (auto& [id, hw] : wins_) {
+        if (!hw.shown || hw.dismissed || !hw.popup || hw.g.kind == WindowKind::Tooltip) continue;
+        auto target = wins_.find(wid);
+        while (target != wins_.end() && target->first != id && target->second.parent)
+            target = wins_.find(target->second.parent);
+        if (target != wins_.end() && target->first == id) continue;
+        hw.dismissed = true;
+        streamer_->dismiss_popup(id);
+        SDL_HideWindow(hw.win);
+    }
+}
+
 void SdlPresenter::handle(const SDL_Event& e) {
     if (!streamer_) return;
     switch (e.type) {
         case SDL_EVENT_MOUSE_MOTION: {
             uint32_t wid = wid_of(e.motion.windowID);
-            if (wid) { pointer_win_ = wid; streamer_->mouse_move(wid, e.motion.x, e.motion.y); }
+            if (chrome_press_) {
+                if (e.motion.state & SDL_BUTTON_LMASK) {
+                    if (wid != chrome_press_->wid || !chrome_press_->near(e.motion.x, e.motion.y))
+                        chrome_press_->moved = true;
+                    break;
+                }
+                chrome_press_.reset();
+            }
+            if (wid) {
+                double x = e.motion.x, y = e.motion.y;
+                if (!pointer_target(wid, x, y)) break;
+                pointer_win_ = wid;
+                streamer_->mouse_move(wid, x, y);
+            }
             break;
         }
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
         case SDL_EVENT_MOUSE_BUTTON_UP: {
             uint32_t wid = wid_of(e.button.windowID);
-            if (!wid) break;
             int b = e.button.button == SDL_BUTTON_RIGHT ? 1 : e.button.button == SDL_BUTTON_MIDDLE ? 2 : 0;
             bool down = e.type == SDL_EVENT_MOUSE_BUTTON_DOWN;
-            if (b == 0 && streamer_->hit_test(wid, static_cast<int>(e.button.x), static_cast<int>(e.button.y)) == 2) {
-                // macOS's yellow button: minimize here (in the runtime it would hide in a Dock nobody sees).
-                if (down) if (auto it = wins_.find(wid); it != wins_.end()) SDL_MinimizeWindow(it->second.win);
+            if (b == 0 && !down && chrome_press_) {
+                const auto press = *chrome_press_;
+                chrome_press_.reset();
+                if (wid == press.wid && !press.moved && press.near(e.button.x, e.button.y)) {
+                    double x = press.x, y = press.y;
+                    if (!pointer_target(wid, x, y)) break;
+                    streamer_->mouse_button(wid, x, y, b, true);
+                    streamer_->mouse_button(wid, x, y, b, false);
+                }
                 break;
             }
-            streamer_->mouse_button(wid, e.button.x, e.button.y, b, down);
+            if (!wid) break;
+            double x = e.button.x, y = e.button.y;
+            const bool inside = pointer_target(wid, x, y);
+            if (down) {
+                dismiss_outside(wid);
+                if (!inside) break;
+            }
+            if (b == 0 && down) {
+                chrome_press_.reset();
+                const auto hit = streamer_->hit_test(wid, static_cast<int>(x), static_cast<int>(y));
+                if (hit == Streamer::Hit::Minimize) {
+                    // Minimize on the host instead of hiding the window in the guest's Dock.
+                    if (auto it = wins_.find(wid); it != wins_.end()) SDL_MinimizeWindow(it->second.win);
+                    break;
+                }
+                if (hit == Streamer::Hit::Zoom) {
+                    // Green maximizes the Linux window, as the desktop's own button would; macOS
+                    // follows the new size. In macOS it would go full screen in a Space nobody sees.
+                    if (auto it = wins_.find(wid); it != wins_.end()) {
+                        if (SDL_GetWindowFlags(it->second.win) & SDL_WINDOW_MAXIMIZED) SDL_RestoreWindow(it->second.win);
+                        else SDL_MaximizeWindow(it->second.win);
+                    }
+                    break;
+                }
+                if (hit != Streamer::Hit::Content) {
+                    // SDL already intercepts native moves. If a press reaches us in the
+                    // title bar, forward only a click so it cannot start a second move in macOS.
+                    chrome_press_ = ChromePress{wid, e.button.x, e.button.y};
+                    break;
+                }
+            }
+            if (b == 1 && down && wins_.at(wid).g.independent &&
+                streamer_->hit_test(wid, static_cast<int>(x), static_cast<int>(y)) == Streamer::Hit::Drag) {
+                // Right-click on the empty title bar: the desktop's window menu (GNOME, KDE).
+                SDL_ShowWindowSystemMenu(wins_.at(wid).win, static_cast<int>(e.button.x), static_cast<int>(e.button.y));
+                break;
+            }
+            streamer_->mouse_button(wid, x, y, b, down);
             break;
         }
         case SDL_EVENT_MOUSE_WHEEL: {
             uint32_t wid = wid_of(e.wheel.windowID);
-            if (!wid) break;
+            if (!wid || chrome_press_) break;
             float dy = e.wheel.y, dx = e.wheel.x;
             if (e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED) { dy = -dy; dx = -dx; }
-            streamer_->scroll(wid, e.wheel.mouse_x, e.wheel.mouse_y, dy, -dx);
+            double x = e.wheel.mouse_x, y = e.wheel.mouse_y;
+            if (!pointer_target(wid, x, y)) break;
+            streamer_->scroll(wid, x, y, dy, -dx);
             break;
         }
         case SDL_EVENT_KEY_DOWN:
         case SDL_EVENT_KEY_UP: {
-            if (!wid_of(e.key.windowID)) break;
-            if (const char* q = scancode_to_qcode(e.key.scancode)) streamer_->key(q, e.type == SDL_EVENT_KEY_DOWN);
+            const auto wid = wid_of(e.key.windowID);
+            if (!wid) break;
+            if (const char* q = scancode_to_qcode(e.key.scancode))
+                streamer_->key(modal_target(wid), q, e.type == SDL_EVENT_KEY_DOWN);
             break;
         }
+        case SDL_EVENT_WINDOW_SHOWN:
+        case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
         case SDL_EVENT_WINDOW_RESIZED:
-        case SDL_EVENT_WINDOW_EXPOSED:
-            // Wayland maps a window only once a buffer answers the compositor's configure: draw the
-            // last frame again rather than wait for macOS to change something (an idle window
-            // would otherwise never appear).
-            if (auto it = wins_.find(wid_of(e.window.windowID)); it != wins_.end() && it->second.shown) redraw(it->second);
+        case SDL_EVENT_WINDOW_EXPOSED: {
+            auto it = wins_.find(wid_of(e.window.windowID));
+            if (it != wins_.end() && it->second.shown) {
+                auto& hw = it->second;
+                if (e.type == SDL_EVENT_WINDOW_RESIZED && hw.g.independent && hw.g.normal() && !hw.g.is_setup_assistant()) {
+                    // Throttled, not debounced: macOS resizes along while the edge is still held.
+                    hw.resized_ms = now_ms();
+                    if (!hw.resize_at) hw.resize_at = hw.resized_ms + kResizeEveryMs;
+                }
+                redraw(hw);
+            }
             if (tiling_ && e.type == SDL_EVENT_WINDOW_RESIZED) kick_sync();
             break;
+        }
         case SDL_EVENT_WINDOW_FOCUS_GAINED: {
             uint32_t wid = wid_of(e.window.windowID);
-            if (wid) streamer_->focus(wid);
+            if (wid) streamer_->focus(modal_target(wid));
             break;
         }
         case SDL_EVENT_WINDOW_FOCUS_LOST: {
-            // Release modifiers, so a Ctrl held while switching windows doesn't stick in macOS.
-            for (const char* q : {"meta_l", "meta_r", "ctrl", "ctrl_r", "shift", "shift_r", "alt", "alt_r"}) streamer_->key(q, false);
+            if (chrome_press_ && chrome_press_->wid == wid_of(e.window.windowID)) chrome_press_.reset();
+            streamer_->release_input();
+            if (streamer_->mode() == CaptureMode::Independent) focus_lost_ = true;
             break;
         }
         case SDL_EVENT_WINDOW_HIDDEN: {
@@ -657,14 +937,19 @@ void SdlPresenter::handle(const SDL_Event& e) {
             uint32_t wid = wid_of(e.window.windowID);
             auto it = wins_.find(wid);
             if (it != wins_.end() && it->second.popup && it->second.shown) {
-                streamer_->key("esc", true);
-                streamer_->key("esc", false);
+                if (!it->second.dismissed && it->second.g.kind != WindowKind::Tooltip) {
+                    it->second.dismissed = it->second.g.independent;
+                    streamer_->dismiss_popup(wid);
+                }
             }
             break;
         }
         case SDL_EVENT_WINDOW_CLOSE_REQUESTED: {
             uint32_t wid = wid_of(e.window.windowID);
-            if (wid) streamer_->close_window(wid);
+            if (wid) {
+                if (wins_.at(wid).popup && wins_.at(wid).g.independent) streamer_->dismiss_popup(wid);
+                else streamer_->close_window(wid);
+            }
             break;
         }
         case SDL_EVENT_CLIPBOARD_UPDATE: {
@@ -682,11 +967,17 @@ void SdlPresenter::handle(const SDL_Event& e) {
 void SdlPresenter::loop() {
     while (!quit_ && !g_stop) {
         SDL_Event e;
-        if (SDL_WaitEventTimeout(&e, 200)) {
+        const bool resizing = std::any_of(wins_.begin(), wins_.end(),
+                                          [](const auto& entry) { return entry.second.resize_at || entry.second.resized_ms; });
+        if (SDL_WaitEventTimeout(&e, resizing ? 25 : 200)) {
             do {
                 if (e.type == SDL_EVENT_QUIT) quit_ = true;
                 else if (e.type != wake_event_) handle(e);
             } while (SDL_PollEvent(&e));
+        }
+        if (focus_lost_) {
+            focus_lost_ = false;
+            if (!SDL_GetKeyboardFocus()) dismiss_outside(0);
         }
         std::deque<Op> ops;
         {
@@ -694,6 +985,7 @@ void SdlPresenter::loop() {
             ops.swap(q_);
         }
         for (auto& op : ops) apply(op);
+        flush_resizes();
     }
 }
 

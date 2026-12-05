@@ -25,6 +25,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <csignal>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -114,6 +115,14 @@ bool ensure_running() {
     return true;
 }
 
+std::string wait_for_capture(Streamer& st, int attempts) {
+    for (int i = 0; i < attempts && st.running() && !st.watching(); ++i) {
+        if (auto error = st.capture_error(); !error.empty()) return error;
+        sleep_ms(100);
+    }
+    return st.running() && st.watching() ? "" : "macOS capture is not ready";
+}
+
 // The running session's control socket: one line per request ("open <app>"), one line back.
 void serve(Streamer& st, SdlPresenter& view, int lsock) {
     for (;;) {
@@ -130,9 +139,8 @@ void serve(Streamer& st, SdlPresenter& view, int lsock) {
             while (!req.empty() && (req.back() == '\n' || req.back() == '\r')) req.pop_back();
             std::string reply;
             if (req.rfind("open ", 0) == 0) {
-                std::string err;
-                for (int i = 0; i < 600 && !st.watching(); ++i) sleep_ms(100);
-                reply = st.launch_app(req.substr(5), err) ? "ok" : "error " + err;
+                auto err = wait_for_capture(st, 600);
+                reply = err.empty() && st.launch_app(req.substr(5), err) ? "ok" : "error " + err;
             } else if (req == "status") {
                 reply = st.debug_json();
             } else if (req == "quit") {
@@ -164,9 +172,19 @@ int listen_control() {
 // Sends a request to a running `lsm run`. Returns false when none is running.
 bool request(const std::string& line, std::string& reply) { return session_request(line, reply); }
 
-int cmd_run(const std::vector<std::string>& apps) {
+CaptureMode configured_capture_mode() {
+    return setting("capture-mode") == "independent" ? CaptureMode::Independent : CaptureMode::DesktopCrop;
+}
+
+int cmd_run(const std::vector<std::string>& apps, CaptureMode mode = configured_capture_mode(),
+            bool explicit_mode = false) {
     std::string reply;
     if (request("status", reply)) {
+        if (explicit_mode && reply.find(mode == CaptureMode::Independent ? "\"capture\":\"independent\"" :
+                                                                        "\"capture\":\"desktop-crop\"") == std::string::npos) {
+            std::cerr << "A session is already running with a different capture mode. Run lsm disconnect, then start the new session.\n";
+            return 1;
+        }
         // Already running: hand the apps to that session.
         for (auto& a : apps) { reply.clear(); request("open " + a, reply); std::cout << a << ": " << reply << "\n"; }
         return 0;
@@ -174,34 +192,40 @@ int cmd_run(const std::vector<std::string>& apps) {
     if (!fs::exists(guest_key())) { std::cerr << "No runtime key; run: lsm setup --accept-license\n"; return 1; }
     if (!ensure_running()) return 1;
     SdlPresenter view;
-    view.set_area(host_area());
+    view.set_inline_modals(setting("inline-modals") != "off");
     if (tiling_enabled()) {
         view.set_tiling(true);
         log_line("lsm", "window-mode = tiled (experimental): Hyprland tiles the windows; `lsm config window-mode floating` turns it off");
     }
     std::string err;
     if (!view.init(err)) { std::cerr << "SDL: " << err << "\n"; return 1; }
-    Streamer st(view, kVm, kSshPort);
+    Streamer st(view, kVm, kSshPort, mode);
     view.attach(&st);
     st.start();
     int ls = listen_control();
     std::thread srv;
     if (ls >= 0) srv = std::thread(serve, std::ref(st), std::ref(view), ls);
+    std::thread launch;
     if (!apps.empty()) {
-        std::thread([&st, apps] {
-            for (int i = 0; i < 3000 && !st.watching(); ++i) sleep_ms(100);
+        launch = std::thread([&st, apps] {
+            if (const auto error = wait_for_capture(st, 3000); !error.empty()) {
+                if (st.running()) log_line("lsm", "couldn't open apps: " + error);
+                return;
+            }
             for (auto& a : apps) {
+                if (!st.running() || !st.watching()) break;
                 std::string e;
                 if (!st.launch_app(a, e)) log_line("lsm", "couldn't open " + a + ": " + e);
             }
-        }).detach();
+        });
     }
     log_line("lsm", "waiting for macOS (first start can take a minute); Ctrl+C to quit (the runtime keeps running)");
     view.loop();
     if (ls >= 0) { shutdown(ls, SHUT_RDWR); close(ls); }
-    if (srv.joinable()) srv.detach();
+    if (srv.joinable()) srv.join();
     unlink(session_socket().c_str());
     st.stop();
+    if (launch.joinable()) launch.join();
     return 0;
 }
 
@@ -431,9 +455,15 @@ int cmd_config(const std::vector<std::string>& rest) {
     struct Key { const char* name; std::vector<std::string> values; const char* about; };
     static const std::vector<Key> keys = {
         {"window-mode", {"floating", "tiled"},
-         "floating (default): windows keep macOS's sizes. tiled (experimental, Hyprland): windows tile\n"
-         "    like any other app and macOS follows their size; small and fixed-size windows float.\n"
+         "floating (default): overlapping windows. tiled (experimental, Hyprland): tile larger windows\n"
+         "    like native apps. With independent capture, macOS follows Linux window sizes in both modes.\n"
          "    Takes effect at the next `lsm run`."},
+        {"capture-mode", {"desktop-crop", "independent"},
+         "independent: capture each Mac window separately and match its size to Linux.\n"
+         "    Requires `lsm capture-setup` and macOS permissions. Takes effect at the next `lsm run`."},
+        {"inline-modals", {"on", "off"},
+         "on (experimental): show attached modal dialogs inside their app's window in independent capture.\n"
+         "    off: show those dialogs in separate windows. Takes effect at the next `lsm run`."},
         {"start-at-login", {"no", "yes"},
          "yes: start macOS when you log in, so Mac apps open in seconds. Apps set to open at login\n"
          "    (lsm app <bundle> login on) start macOS anyway."},
@@ -479,7 +509,10 @@ void usage() {
         "  lsm setup --accept-license     download macOS from Apple and set it up (unattended, ~1-2 h)\n"
         "  lsm setup --repair             only redo the account/SSH/auto-login step\n"
         "  lsm setup ... --vm-dir <dir>   put macOS in <dir> (before it is set up)\n"
-        "  lsm run [app ...]              start the runtime and show its app windows\n"
+        "  lsm run [--independent|--desktop-crop] [app ...]  show macOS app windows\n"
+        "  lsm capture-setup              install the independent capture helper in macOS\n"
+        "  lsm disconnect                 close the window session; keep macOS running\n"
+        "  lsm status                     show capture mode and current guest windows\n"
         "  lsm open <app>                 open a Mac app: bundle id (com.apple.Safari), name, or /path\n"
         "  lsm install <file>             install a .dmg/.pkg/.zip/.app into the runtime\n"
         "  lsm apps [--refresh]           list the Mac apps (--refresh asks the running macOS)\n"
@@ -490,7 +523,7 @@ void usage() {
         "  lsm-launcher                   the LSM app: all of the above in a window\n"
         "  lsm shell [command]            shell (or one command) inside the runtime\n"
         "  lsm stop                       shut the runtime down\n"
-        "  lsm config [key [value]]       show or change a setting (window-mode, start-at-login)\n"
+        "  lsm config [key [value]]       show or change a setting\n"
         "  lsm --version                  print the version\n\n"
         "By using `lsm setup --accept-license` you accept Apple's macOS Software License Agreement\n"
         "(https://www.apple.com/legal/sla/). Run macOS only on hardware its license allows.\n";
@@ -500,13 +533,14 @@ void usage() {
 
 int main(int argc, char** argv) {
     end_children_on_signals();   // `lsm run` replaces it with its own, which closes the session
+    std::signal(SIGPIPE, SIG_IGN);
     std::vector<std::string> args(argv + 1, argv + argc);
     if (args.empty() || args[0] == "-h" || args[0] == "--help" || args[0] == "help") { usage(); return args.empty() ? 1 : 0; }
     if (args[0] == "--version" || args[0] == "version") { std::cout << "lsm " LSM_VERSION "\n"; return 0; }
     const std::string cmd = args[0];
     std::vector<std::string> rest(args.begin() + 1, args.end());
     // These take no arguments: `lsm stop --help` must not shut macOS down.
-    for (const char* bare : {"doctor", "status", "stop", "integration"})
+    for (const char* bare : {"doctor", "status", "stop", "integration", "disconnect"})
         if (cmd == bare && !rest.empty()) { usage(); return 2; }
     if (cmd == "doctor") return cmd_doctor();
     if (cmd == "setup") {
@@ -540,7 +574,20 @@ int main(int argc, char** argv) {
         write_file(lsm_root() + "/license-acceptance", "Apple macOS Software License Agreement accepted via `lsm setup --accept-license`\n");
         return p.run() ? 0 : 1;
     }
-    if (cmd == "run") return cmd_run(rest);
+    if (cmd == "run") {
+        CaptureMode mode = configured_capture_mode();
+        bool explicit_mode = false;
+        if (!rest.empty() && (rest.front() == "--independent" || rest.front() == "--desktop-crop")) {
+            mode = rest.front() == "--independent" ? CaptureMode::Independent : CaptureMode::DesktopCrop;
+            explicit_mode = true;
+            rest.erase(rest.begin());
+        }
+        return cmd_run(rest, mode, explicit_mode);
+    }
+    if (cmd == "capture-setup" && rest.empty()) {
+        if (!ensure_running() || !ssh_ready(30000)) return 1;
+        return install_capture_helper(kSshPort);
+    }
     if (cmd == "open" && rest.size() == 1) return cmd_open(rest[0]);
     if (cmd == "install" && rest.size() == 1) return cmd_install(rest[0]);
     if (cmd == "desktop") return cmd_desktop(rest);
@@ -562,6 +609,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (cmd == "config") return cmd_config(rest);
+    if (cmd == "disconnect") { std::string r; request("quit", r); return 0; }
     if (cmd == "stop") {
         std::string r;
         request("quit", r);   // close the window session first

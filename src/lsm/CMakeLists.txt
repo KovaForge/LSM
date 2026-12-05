@@ -1,5 +1,7 @@
 find_package(SDL3 REQUIRED CONFIG)
 find_package(Threads REQUIRED)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(LZ4 REQUIRED IMPORTED_TARGET liblz4)
 
 set(LSM_BUILD_VERSION "${PROJECT_VERSION}-dev" CACHE STRING "Version string that lsm --version prints")
 
@@ -16,14 +18,21 @@ target_compile_definitions(lsmcore PUBLIC LSM_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
 target_compile_options(lsmcore PRIVATE -Wall -Wextra)
 target_link_libraries(lsmcore PUBLIC Threads::Threads)
 
+add_library(lsm-capture-frame STATIC capture_frame.cpp)
+target_compile_options(lsm-capture-frame PRIVATE -Wall -Wextra)
+target_include_directories(lsm-capture-frame PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(lsm-capture-frame PUBLIC PkgConfig::LZ4)
+
 add_executable(lsm
+    independent_capture.cpp
+    streamer_independent.cpp
     main.cpp
     provision.cpp
     sdl_presenter.cpp
     streamer.cpp
 )
 target_compile_options(lsm PRIVATE -Wall -Wextra)
-target_link_libraries(lsm PRIVATE lsmcore SDL3::SDL3)
+target_link_libraries(lsm PRIVATE lsmcore SDL3::SDL3 lsm-capture-frame)
 
 install(TARGETS lsm RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(DIRECTORY ${PROJECT_SOURCE_DIR}/src/lsm-guest/ DESTINATION ${CMAKE_INSTALL_DATADIR}/lsm/lsm-guest)

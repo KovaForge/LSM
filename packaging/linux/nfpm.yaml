@@ -52,7 +52,7 @@ contents:
     dst: /usr/share/doc/lsm/BUILDINFO
     file_info: {mode: 0644}
 
-# lsm links only glibc and libstdc++. SDL loads the display libraries at run time,
+# SDL loads the display libraries at run time,
 # so they are recommendations: a headless install still runs `lsm doctor`.
 # lsm-launcher links GTK 4 (built against Debian 12's, using only the 4.6 API).
 overrides:
@@ -61,6 +61,7 @@ overrides:
       - libc6 (>= 2.34)
       - libstdc++6 (>= 12)
       - libgcc-s1
+      - liblz4-1
       - openssh-client
       - libgtk-4-1 (>= 4.6)
     recommends:
@@ -85,6 +86,7 @@ overrides:
       - glibc >= 2.34
       - libstdc++
       - openssh-clients
+      - lz4-libs
       - gtk4 >= 4.6
     recommends:
       - libwayland-client

@@ -32,7 +32,7 @@ case $family in
         install=(apt-get install -y --no-install-recommends ca-certificates libstdc++6 openssh-client
             libwayland-client0 libwayland-cursor0 libwayland-egl1 libxkbcommon0 libdecor-0-0
             libx11-6 libx11-xcb1 libxcursor1 libxext6 libxi6 libxfixes3 libxrandr2 libxss1 libxtst6 libegl1 libgl1
-            libgtk-4-1)
+            libgtk-4-1 liblz4-1)
         ;;
     fedora)
         [[ $id == fedora && $major -lt 39 ]] && too_old 'Fedora 39'
@@ -40,13 +40,13 @@ case $family in
         install=(dnf install -y ca-certificates libstdc++ openssh-clients
             libwayland-client libwayland-cursor libwayland-egl libxkbcommon libdecor
             libX11 libX11-xcb libXcursor libXext libXi libXfixes libXrandr libXScrnSaver libXtst libglvnd-egl libglvnd-glx
-            gtk4)
+            gtk4 lz4-libs)
         ;;
     arch)
         update=()
         install=(pacman -S --needed --noconfirm ca-certificates gcc-libs openssh
             wayland libxkbcommon libdecor libx11 libxcursor libxext libxi libxfixes libxrandr libxss libxtst libglvnd
-            gtk4)
+            gtk4 lz4)
         ;;
     *)
         echo "No client dependency list for ${id:-this distro}. See INSTALL.md." >&2

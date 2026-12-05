@@ -13,3 +13,11 @@ add_executable(lsm-setup-status-test setup_status.cpp)
 target_link_libraries(lsm-setup-status-test PRIVATE lsmcore)
 add_test(NAME setup-status COMMAND lsm-setup-status-test)
 add_test(NAME setup-e2e COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/setup_e2e.sh $<TARGET_FILE:lsm> ${CMAKE_CURRENT_SOURCE_DIR}/fake-reims-ctl)
+
+add_executable(lsm-window-scene-test window_scene.cpp)
+target_include_directories(lsm-window-scene-test PRIVATE ${PROJECT_SOURCE_DIR}/src/lsm)
+add_test(NAME window-scene COMMAND lsm-window-scene-test)
+
+add_executable(lsm-capture-frame-test capture_frame.cpp)
+target_link_libraries(lsm-capture-frame-test PRIVATE lsm-capture-frame)
+add_test(NAME capture-frame COMMAND lsm-capture-frame-test)

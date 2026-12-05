@@ -15,7 +15,7 @@ LSM is tested on **Omarchy 4** with Hyprland. Packages for other distros exist a
 On Omarchy, install the build tools, then install [reims-vgpu](https://github.com/steelbrain/reims-vgpu), which provides the GPU layer and the `reims-ctl` tool LSM drives:
 
 ```sh
-sudo pacman -S --needed sdl3 gtk4 cmake ninja gcc openssh
+sudo pacman -S --needed sdl3 gtk4 lz4 pkgconf cmake ninja gcc openssh
 git clone https://github.com/steelbrain/reims-vgpu
 reims-vgpu/scripts/install-ctl.sh
 ```

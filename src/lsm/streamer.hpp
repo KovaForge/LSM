@@ -1,13 +1,5 @@
 #pragma once
-// Puts each macOS app window on the Linux desktop as its own window (originally based on WSM's
-// WindowStreamer):
-//   - Window list: one long-lived SSH session runs a small JXA script in the runtime that
-//     reports on-screen app windows (CGWindowListCopyWindowInfo).
-//   - Pixels: QEMU's VNC server (localhost) pushes the runtime's changed screen areas; right
-//     after input, QMP screendumps are used instead (fresher). Each window's rectangle is
-//     cropped out and handed to the Presenter (an SDL window per macOS window).
-//   - Input: events on those windows are mapped back to runtime screen coordinates and
-//     injected over QMP (input-send-event), so the app receives normal HID input.
+// Publishes guest windows through ScreenCaptureKit or the legacy QEMU desktop crop.
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -20,6 +12,7 @@
 #include <thread>
 #include <vector>
 
+#include "independent_capture.hpp"
 #include "util.hpp"
 
 namespace lsm::lnx {
@@ -27,10 +20,22 @@ namespace lsm::lnx {
 struct GuestWindow {
     uint32_t wid = 0;
     uint32_t pid = 0;
-    int layer = 0;                  // 0 = normal app window; others are menus, panels, popovers
+    int layer = 0;                  // WindowServer layer; app popups can also be on layer zero.
+    int z = 0;                      // Back to front within the window list.
     int x = 0, y = 0, w = 0, h = 0; // runtime screen points
     std::string owner, bundle;
-    uint32_t parent = 0;            // for layer != 0: the app's front normal window, if any
+    uint32_t parent = 0;
+    WindowKind kind = WindowKind::Window;
+    bool independent = false;
+    bool modal = false;
+    std::string title;
+    bool system_overlay = false;    // Track for occlusion, never show as a Linux window.
+    bool embedded = false;          // Already displayed at the correct position inside its parent.
+    bool presented() const { return !system_overlay && !embedded; }
+    bool normal() const { return kind == WindowKind::Window && layer == 0 && parent == 0 && !system_overlay; }
+    bool is_modal_panel() const { return layer == 8; } // kCGModalPanelWindowLevel, e.g. Open dialogs
+    bool is_toplevel() const { return layer == 0 || is_modal_panel(); }
+    bool is_setup_assistant() const { return bundle == "com.apple.SetupAssistant" || owner == "Setup Assistant"; }
 };
 
 // Where windows end up. Called from the streamer's threads; implementations must be thread-safe.
@@ -49,7 +54,9 @@ public:
 
 class Streamer {
 public:
-    Streamer(Presenter& out, std::string vm, int ssh_port);
+    enum class Hit { Content, Chrome, Drag, Minimize, Zoom };
+
+    Streamer(Presenter& out, std::string vm, int ssh_port, CaptureMode mode = CaptureMode::DesktopCrop);
     ~Streamer();
 
     void start();
@@ -59,11 +66,13 @@ public:
     void mouse_move(uint32_t wid, double lx, double ly);
     void mouse_button(uint32_t wid, double lx, double ly, int button, bool down);   // 0 left 1 right 2 middle
     void scroll(uint32_t wid, double lx, double ly, double dy, double dx);
-    void key(const std::string& qcode, bool down);
+    void key(uint32_t wid, const std::string& qcode, bool down);
+    void release_input();
+    void dismiss_popup(uint32_t wid);
     void focus(uint32_t wid);
     void close_window(uint32_t wid);
-    // 0: hand the point to the guest, 1: empty title bar (drag natively), 2: minimize button.
-    int hit_test(uint32_t wid, int lx, int ly);
+    void resize_window(uint32_t wid, int w, int h);
+    Hit hit_test(uint32_t wid, int lx, int ly);
 
     // Tiling: moves and resizes a runtime window to this frame (runtime points) by dragging its
     // corners, which needs no macOS permission. Thread-safe; the newest frame per window wins.
@@ -84,22 +93,39 @@ public:
     bool watching() const { return watching_.load(); }
     bool vnc_live() const { return vnc_live_.load(); }
     size_t window_count() const;
+    CaptureMode mode() const { return mode_; }
+    bool running() const { return running_.load(); }
     std::string debug_json() const;
+    std::string capture_error() const;
 
     static constexpr uint16_t kVncPort = 5915;
 
 private:
     struct Win : GuestWindow {
-        int z = 0;
         int64_t changed_ms = 0;
         int missing = 0;
         int min_x = 49, min_y = 26;   // macOS minimize button centre, window px
         int radius = 0;               // corner radius (px), measured where a corner shows the desktop
         bool created = false;
+        uint64_t captured_frames = 0;
     };
     struct Frame { int w = 0, h = 0; std::vector<uint8_t> px; };
 
+    struct Input {
+        enum Kind { Focus, Move, Button, Wheel, Key, Release, Dismiss, Close, Resize };
+        Kind kind;
+        uint32_t wid = 0;
+        int x = 0, y = 0, button = 0;
+        bool down = false;
+        std::string code{};
+        int count = 0;
+    };
+
     void watch_loop();
+    void independent_watch();
+    void independent_input();
+    void target_input(Input input);
+    void capture_status(const std::string& message, bool rejected = false);
     void capture_loop();
     void vnc_loop();
     void input_loop();
@@ -111,14 +137,18 @@ private:
     bool raise_if_covered(const Win& g, int x, int y);
     void fill_screen(const Win& g);
     bool lookup(uint32_t wid, Win& out) const;
+    Hit traffic_light(uint32_t wid, const Win& g, int x, int y);
+    bool system_overlay_at(const Win& window, int x, int y) const;
     void queue(const std::string& ev);
     void queue_abs(int gx, int gy);
+    std::string absolute_events(int gx, int gy) const;
     bool to_guest(uint32_t wid, double lx, double ly, int& gx, int& gy, Win* win = nullptr) const;
     void after_connect();
 
     Presenter& out_;
     std::string vm_, vm_dir_, root_;
     int ssh_port_;
+    const CaptureMode mode_;
 
     std::atomic<bool> running_{false}, watching_{false}, vnc_live_{false};
     std::atomic<int64_t> last_input_ms_{0}, stack_changed_ms_{0};
@@ -126,8 +156,7 @@ private:
 
     mutable std::mutex mu_;
     std::map<uint32_t, Win> wins_;
-    std::map<uint32_t, int64_t> pid_empty_since_;
-    std::string stack_sig_;
+    std::string stack_sig_, capture_status_, capture_error_;
     int screen_w_ = 1920, screen_h_ = 1080;   // runtime screen, points
 
     std::mutex frame_mu_;
@@ -147,6 +176,7 @@ private:
     std::mutex in_mu_;
     std::condition_variable in_cv_;
     std::deque<std::string> in_q_;
+    std::deque<Input> target_q_;
 
     std::mutex sh_mu_;
     Proc sh_;                                 // persistent ssh + zsh -s
@@ -164,7 +194,7 @@ private:
     std::map<uint32_t, int64_t> uncovered_ms_; // tiling: last raise per window
     std::atomic<bool> arranging_{false};      // a corner drag is running: host pointer input waits
 
-    std::thread watch_t_, capture_t_, vnc_t_, input_t_, arrange_t_;
+    std::thread watch_t_, capture_t_, vnc_t_, input_t_, arrange_t_, profile_t_;
 };
 
 } // namespace lsm::lnx
