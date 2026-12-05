@@ -59,6 +59,9 @@ private:
         uint32_t inline_root = 0;    // uses this window's renderer instead of its own SDL window
         bool popup = false;
         bool shown = false;
+        SDL_Texture* lights_tex = nullptr;   // the traffic lights, drawn per pixel
+        int lights_w = 0, lights_h = 0;
+        bool lights_hot = false;     // pointer over the traffic lights: show their glyphs
         bool dismissed = false;
         std::string hypr_addr;       // Hyprland's address for it (resizes go through hyprctl)
         bool addr_pending = false;   // being looked up
@@ -94,6 +97,7 @@ private:
     void flush_resizes();
     void redraw(HostWin& hw);
     void draw_traffic_lights(HostWin& hw, const SDL_FRect& dst);
+    void set_lights_hot(uint32_t wid, float x, float y);
     void resize(HostWin& hw, int w, int h);
     void find_addr(HostWin& hw);
     void float_window(HostWin& hw);
