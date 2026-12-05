@@ -1,0 +1,234 @@
+import AppKit
+import ApplicationServices
+import Darwin
+import Foundation
+import OSLog
+import ScreenCaptureKit
+
+@MainActor
+final class CaptureService {
+    private struct Active {
+        let stream: SCStream
+        var dimensions: CGSize
+        let pointPixelScale: CGFloat
+        let token: UUID
+        let output: WindowOutput
+    }
+
+    private static func configuration(size: CGSize, pointPixelScale: CGFloat) -> SCStreamConfiguration {
+        let config = SCStreamConfiguration()
+        let scale = min(max(pointPixelScale, 1), 4096 / max(size.width, size.height))
+        config.width = max(1, Int((size.width * scale).rounded()))
+        config.height = max(1, Int((size.height * scale).rounded()))
+        config.pixelFormat = kCVPixelFormatType_32BGRA
+        config.minimumFrameInterval = CMTime(value: 1, timescale: 20)
+        config.queueDepth = 3
+        config.includeChildWindows = false
+        config.ignoreShadowsSingleWindow = true
+        config.ignoreGlobalClipSingleWindow = true
+        config.shouldBeOpaque = false
+        config.showsCursor = false
+        return config
+    }
+
+    private let scene = WindowScene()
+    private let log = Logger(subsystem: "org.lsm.capture", category: "capture")
+    private let samples = DispatchQueue(label: "org.lsm.capture.samples", qos: .userInitiated)
+    private var active: [CGWindowID: Active] = [:]
+    private var failed: [CGWindowID: Date] = [:]
+    private var mailbox: VideoMailbox?
+
+    nonisolated func accept(_ peer: Connection) {
+        switch peer.line() {
+        case "VIDEO 1":
+            Task { await capture(peer) }
+        case "INPUT 1":
+            Task {
+                // SSH and socket reads must not block AppKit or the capture callbacks.
+                await relay(peer)
+            }
+        default: break
+        }
+    }
+
+    @concurrent private func relay(_ peer: Connection) async {
+        guard peer.send("H 1") else { return }
+        while let line = peer.line() {
+            let response = await input(line)
+            if !peer.send(response) { return }
+        }
+    }
+
+    private func input(_ line: String) -> String {
+        guard let mailbox, !mailbox.stopped else { return "NO" }
+        let parts = line.split(separator: " ")
+        guard parts.count >= 2, let id = CGWindowID(parts[1]) else { return "NO" }
+        switch parts[0] {
+        case "focus": return scene.focus(id) ? "OK" : "NO"
+        case "key": return scene.keyboard(id) ? "OK" : "NO"
+        case "close": return scene.close(id) ? "OK" : "NO"
+        case "dismiss": return scene.dismiss(id) ? "OK" : "NO"
+        case "resize":
+            guard parts.count == 4, let width = Int(parts[2]), let height = Int(parts[3]),
+                  (1...32768).contains(width), (1...32768).contains(height) else { return "NO" }
+            return scene.resize(id, to: CGSize(width: width, height: height)) ? "OK" : "NO"
+        case "point":
+            guard parts.count == 4, let x = Int(parts[2]), let y = Int(parts[3]),
+                  let p = scene.point(id, x: x, y: y) else { return "NO" }
+            return "OK \(Int(p.x)) \(Int(p.y))"
+        default: return "NO"
+        }
+    }
+
+    private func capture(_ peer: Connection) async {
+        guard mailbox == nil else { _ = peer.send("E another capture session is connected"); return }
+        guard CGPreflightScreenCaptureAccess(), AXIsProcessTrusted() else {
+            _ = peer.send("E grant LSMCapture Screen Recording and Accessibility in macOS, then quit and reopen LSMCapture")
+            return
+        }
+        guard scene.canIdentifyWindows else {
+            _ = peer.send("E this macOS version cannot match Accessibility windows to capture IDs")
+            return
+        }
+        let box = VideoMailbox()
+        mailbox = box
+        DispatchQueue.global(qos: .userInitiated).async { box.write(to: peer) }
+        var previous = ""
+        var clipCount = NSPasteboard.general.changeCount
+        var errors = 0
+        while !box.stopped {
+            do {
+                let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+                errors = 0
+                scene.update(content.windows)
+                let display = CGDisplayBounds(CGMainDisplayID())
+                let packet = "S \(Int(display.width)) \(Int(display.height))\nW " +
+                    scene.order.compactMap { scene.nodes[$0]?.description }.joined(separator: ";")
+                await reconcile(box, scenePacket: packet, previous: &previous)
+                let pasteboard = NSPasteboard.general
+                if pasteboard.changeCount != clipCount {
+                    clipCount = pasteboard.changeCount
+                    if let s = pasteboard.string(forType: .string), s.utf8.count < 1_000_000 {
+                        box.copy("C " + Data(s.utf8).base64EncodedString())
+                    }
+                }
+            } catch {
+                errors += 1
+                log.error("Window enumeration: \(error.localizedDescription, privacy: .public)")
+                if errors >= 3 {
+                    box.report("Window enumeration failed: \(error.localizedDescription)")
+                    break
+                }
+            }
+            try? await Task.sleep(for: .milliseconds(120))
+        }
+        box.finish()
+        for value in active.values { try? await value.stream.stopCapture() }
+        active.removeAll()
+        failed.removeAll()
+        mailbox = nil
+    }
+
+    private func reconcile(_ box: VideoMailbox, scenePacket: String, previous: inout String) async {
+        var starting: [CGWindowID: Active] = [:]
+        var stopping: [Active] = []
+        var resizing: [(CGWindowID, Active, SCStreamConfiguration)] = []
+        for (id, value) in active {
+            guard let size = scene.nodes[id]?.bounds.size else {
+                active.removeValue(forKey: id)
+                stopping.append(value)
+                continue
+            }
+            // A window being resized keeps its stream: restarting it for every new size would
+            // deliver no frames at all while an edge is dragged.
+            if size != value.dimensions {
+                active[id]?.dimensions = size
+                resizing.append((id, value, Self.configuration(size: size, pointPixelScale: value.pointPixelScale)))
+            }
+        }
+        failed = failed.filter { scene.nodes[$0.key] != nil }
+        for id in scene.order {
+            guard active[id] == nil, let node = scene.nodes[id],
+                  failed[id, default: .distantPast] < Date() else { continue }
+            let filter = SCContentFilter(desktopIndependentWindow: node.source)
+            let size = node.bounds.size
+            let pointPixelScale = CGFloat(filter.pointPixelScale)
+            let config = Self.configuration(size: size, pointPixelScale: pointPixelScale)
+            let token = UUID()
+            let output = WindowOutput(id: id, token: token, mailbox: box) { [weak self] id, token, error in
+                Task { @MainActor in self?.streamFailed(id, token: token, error: error) }
+            }
+            let stream = SCStream(filter: filter, configuration: config, delegate: output)
+            do {
+                try stream.addStreamOutput(output, type: .screen, sampleHandlerQueue: samples)
+                let value = Active(stream: stream, dimensions: size, pointPixelScale: pointPixelScale,
+                                   token: token, output: output)
+                active[id] = value
+                starting[id] = value
+            } catch {
+                failed[id] = Date(timeIntervalSinceNow: 2)
+                box.report("Window \(id) capture failed: \(error.localizedDescription)")
+                log.error("Window \(id): \(error.localizedDescription, privacy: .public)")
+            }
+        }
+        if scenePacket != previous || !starting.isEmpty || !stopping.isEmpty {
+            previous = scenePacket
+            box.update(scenePacket, allowed: active.mapValues(\.token))
+        }
+        for value in stopping { try? await value.stream.stopCapture() }
+        for (id, value, config) in resizing {
+            do { try await value.stream.updateConfiguration(config) }
+            catch {
+                // Start over with a fresh stream at the next pass.
+                guard active[id]?.token == value.token else { continue }
+                active.removeValue(forKey: id)
+                try? await value.stream.stopCapture()
+            }
+        }
+        for (id, value) in starting {
+            do { try await value.stream.startCapture() }
+            catch { streamFailed(id, token: value.token, error: error) }
+        }
+    }
+
+    private func streamFailed(_ id: CGWindowID, token: UUID, error: any Error) {
+        guard active[id]?.token == token else { return }
+        active.removeValue(forKey: id)
+        failed[id] = Date(timeIntervalSinceNow: 2)
+        // ScreenCaptureKit may stop first when the app closes a window.
+        if (error as? SCStreamError)?.code == .noCaptureSource, !scene.onScreen(id) { return }
+        let reason = error.localizedDescription
+        mailbox?.report("Window \(id) capture stopped: \(reason)")
+        log.error("Window \(id): \(reason, privacy: .public)")
+    }
+}
+
+_ = NSApplication.shared
+if CommandLine.arguments.contains("--request") {
+    if !CGPreflightScreenCaptureAccess() { _ = CGRequestScreenCaptureAccess() }
+    let prompt = ["AXTrustedCheckOptionPrompt": true]
+    _ = AXIsProcessTrustedWithOptions(prompt as CFDictionary)
+}
+
+let service = CaptureService()
+let directory = NSHomeDirectory() + "/Library/Caches/LSM/capture"
+do {
+    try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true,
+                                            attributes: [.posixPermissions: 0o700])
+    let server = try listenSocket(directory + "/socket")
+    DispatchQueue.global().async {
+        while true {
+            let fd = accept(server, nil, nil)
+            if fd < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            let peer = Connection(fd)
+            DispatchQueue.global().async { service.accept(peer) }
+        }
+    }
+    NSApplication.shared.run()
+} catch {
+    Logger(subsystem: "org.lsm.capture", category: "startup").error("\(error.localizedDescription, privacy: .public)")
+    exit(1)
+}

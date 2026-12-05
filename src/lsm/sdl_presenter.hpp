@@ -1,7 +1,7 @@
 #pragma once
 // SDL3 windows for streamed macOS windows. Runs on the main thread (SDL's video thread);
 // the streamer's threads hand it work through a queue.
-#include "streamer.hpp"
+#include "window_scene.hpp"
 
 #include <SDL3/SDL.h>
 
@@ -11,6 +11,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -23,10 +24,9 @@ public:
     ~SdlPresenter() override;
     bool init(std::string& err);
     void attach(Streamer* s) { streamer_ = s; }
-    // Where windows go: the runtime's screen maps onto this host area (Hyprland).
-    void set_area(const HostArea& a) { area_ = a; }
     // Experimental (window-mode = tiled): Hyprland tiles the windows and macOS follows.
     void set_tiling(bool on) { tiling_ = on; }
+    void set_inline_modals(bool on) { inline_modals_ = on; }
 
     // Presenter (any thread)
     void upsert(const GuestWindow& g, double scale) override;
@@ -44,11 +44,21 @@ private:
         SDL_Window* win = nullptr;
         SDL_Renderer* ren = nullptr;
         SDL_Texture* tex = nullptr;
+        int64_t resize_at = 0;       // next size request to macOS (throttled while dragging)
+        int64_t resized_ms = 0;      // last Linux resize: the frame lags it, so draw it 1:1
+        SDL_HitTestResult edge = SDL_HITTEST_NORMAL;   // resize handle under the last press
+        double density = 1;          // texture pixels per point
+        uint8_t chrome_bg[3] = {236, 236, 236};   // title bar colour next to the traffic lights
+        int requested_w = 0, requested_h = 0;
+        int frame_w = 0, frame_h = 0;  // guest points represented by the last frame
         int tw = 0, th = 0;          // texture size
         GuestWindow g;
-        uint32_t parent = 0;         // popups: the guest window they hang off
+        int popup_x = 0, popup_y = 0;
+        uint32_t parent = 0;
+        uint32_t inline_root = 0;    // uses this window's renderer instead of its own SDL window
         bool popup = false;
         bool shown = false;
+        bool dismissed = false;
         std::string hypr_addr;       // Hyprland's address for it (resizes go through hyprctl)
         bool addr_pending = false;   // being looked up
         double scale = 1;            // pixels per runtime point
@@ -68,12 +78,21 @@ private:
     void push(Op&& op);
     void apply(Op& op);
     void do_upsert(const GuestWindow& g, double scale);
+    void attach_pending_children(uint32_t wid);
     void do_destroy(uint32_t wid);
-    void do_present(uint32_t wid, int w, int h, const std::vector<uint8_t>& px);
+    void do_present(uint32_t wid, int w, int h, std::vector<uint8_t>&& px);
+    void dismiss_outside(uint32_t wid);
+    static SDL_FRect viewport(const HostWin& hw);
+    bool logical_point(uint32_t wid, double& x, double& y) const;
+    bool pointer_target(uint32_t& wid, double& x, double& y) const;
+    uint32_t modal_target(uint32_t wid) const;
+    InlineRect inline_rect(const HostWin& hw) const;
+    std::pair<int, int> popup_position(const HostWin& parent, const GuestWindow& popup, double scale) const;
+    void flush_resizes();
     void redraw(HostWin& hw);
+    void draw_traffic_lights(HostWin& hw, const SDL_FRect& dst);
     void resize(HostWin& hw, int w, int h);
-    void place(HostWin& hw);
-    void find_addr(HostWin& hw, bool then_place);
+    void find_addr(HostWin& hw);
     void float_window(HostWin& hw);
     void tile_rules();
     void hypr_events();
@@ -87,14 +106,26 @@ private:
     std::mutex q_mu_;
     std::deque<Op> q_;
     uint32_t wake_event_ = 0;
-    bool quit_ = false;
-    std::map<uint32_t, HostWin> wins_;            // by guest window id
+    std::atomic<bool> quit_{false};
+    bool focus_lost_ = false;
+    std::map<uint32_t, HostWin> wins_;
+    std::map<uint32_t, Op> pending_windows_, pending_frames_;            // by guest window id
     std::map<SDL_WindowID, uint32_t> by_sdl_;     // SDL window -> guest window id
     std::string last_clip_;                        // set by us, from the guest
     uint32_t pointer_win_ = 0;                     // guest window under the pointer
-    HostArea area_;
+    struct ChromePress {
+        uint32_t wid;
+        float x, y;
+        bool moved = false;
+        bool near(float px, float py) const {
+            const float dx = px - x, dy = py - y;
+            return dx * dx + dy * dy <= 16;
+        }
+    };
+    std::optional<ChromePress> chrome_press_;
 
     bool tiling_ = false;
+    bool inline_modals_ = true;
     std::mutex tile_mu_;
     std::condition_variable tile_cv_;
     bool tile_kick_ = false, tile_stop_ = false;
