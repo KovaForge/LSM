@@ -18,10 +18,8 @@ target_compile_definitions(lsm-launcher PRIVATE
 target_compile_options(lsm-launcher PRIVATE -Wall -Wextra -Werror=deprecated-declarations)
 target_link_libraries(lsm-launcher PRIVATE lsmcore PkgConfig::GTK4)
 
-# The full path, so the entry works where the install's bin isn't on the session's PATH (~/.local).
-set(LSM_LAUNCHER_EXEC "${CMAKE_INSTALL_FULL_BINDIR}/lsm-launcher")
-configure_file(io.github.janoschbl.LSM.desktop.in io.github.janoschbl.LSM.desktop @ONLY)
-
 install(TARGETS lsm-launcher RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-install(FILES ${CMAKE_CURRENT_BINARY_DIR}/io.github.janoschbl.LSM.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
+# Generate the entry at install time, when --prefix has taken effect.
+configure_file(install-desktop.cmake.in install-desktop.cmake @ONLY)
+install(SCRIPT "${CMAKE_CURRENT_BINARY_DIR}/install-desktop.cmake")
 install(FILES io.github.janoschbl.LSM.metainfo.xml DESTINATION ${CMAKE_INSTALL_DATADIR}/metainfo)
