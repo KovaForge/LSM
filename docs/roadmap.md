@@ -7,7 +7,7 @@ This is what I want to build. Nothing here has a date, and the order can change.
 These exist, but are not verified on real hardware outside Omarchy.
 
 - **Release packages.** Every push to `main` builds a `.deb`, an `.rpm`, an AppImage and a `.tar.gz` and publishes them as a [GitHub prerelease](https://github.com/janoschbl/LSM/releases). See [Releases](releases.md).
-- **Setup guide in the LSM app.** The first setup needs no terminal. The guide checks the PC, takes the folder and Apple's license, and shows the download and each step. See [Set up macOS](setup.md#from-the-lsm-app). Tested against a stand-in for reims-ctl; a full run on a fresh PC is still to do.
+- **Setup guide in the LSM app.** The first setup needs no terminal. The guide checks the PC, takes the folder and Apple's license, and shows the download and each step. See [Set up macOS](setup.md#from-the-lsm-app). Tested against a stand-in for reims-ctl; a full run on a fresh PC is still to do. The Reims install button (`lsm prepare`) is untested against the real build.
 - **Automated install checks** in Ubuntu 22.04, 24.04 and 26.04, Debian 12 and 13, and Fedora 43 and 45 containers, on GitHub Actions and on Depot CI.
 
 ## Next
@@ -15,7 +15,7 @@ These exist, but are not verified on real hardware outside Omarchy.
 - **Tiling by default.** Today Mac windows need a float rule in Hyprland, so they sit on top of your layout. I want them to join the tiling layout like any other window, with floating as the exception for dialogs and popups.
 - **Ubuntu and Debian on real hardware.** Boot macOS with the `.deb` on a stock install and fix what breaks.
 - **Fedora on real hardware.** Same thing with the `.rpm`.
-- **Reims in the packages**, or a package for it, so one install gets everything.
+- **Prebuilt Reims.** The installer builds Reims on the user's PC (`lsm prepare`, 20 to 60 minutes). A prebuilt Reims would cut that to minutes. Reims is GPL/LGPL, so shipping it is allowed.
 - **An apt and dnf repository**, so updates come through the package manager.
 - **Other Hyprland and tiling setups.** Omarchy is the only tested host right now.
 
