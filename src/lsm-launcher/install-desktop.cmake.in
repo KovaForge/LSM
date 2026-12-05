@@ -1,0 +1,13 @@
+# Use the full path so the menu works even if the session's PATH lacks the install's bin.
+# DESTDIR only stages the files. It must not appear in the installed command.
+set(LSM_LAUNCHER_EXEC "@CMAKE_INSTALL_BINDIR@/lsm-launcher")
+cmake_path(ABSOLUTE_PATH LSM_LAUNCHER_EXEC BASE_DIRECTORY "${CMAKE_INSTALL_PREFIX}" NORMALIZE)
+if(LSM_LAUNCHER_EXEC MATCHES "[ \t]")
+    set(LSM_LAUNCHER_EXEC "\"${LSM_LAUNCHER_EXEC}\"")
+endif()
+
+set(desktop_dir "@CMAKE_INSTALL_DATADIR@/applications")
+cmake_path(ABSOLUTE_PATH desktop_dir BASE_DIRECTORY "${CMAKE_INSTALL_PREFIX}" NORMALIZE)
+set(desktop_file "@CMAKE_CURRENT_BINARY_DIR@/io.github.janoschbl.LSM.desktop")
+configure_file("@CMAKE_CURRENT_SOURCE_DIR@/io.github.janoschbl.LSM.desktop.in" "${desktop_file}" @ONLY)
+file(INSTALL DESTINATION "${desktop_dir}" TYPE FILE FILES "${desktop_file}")

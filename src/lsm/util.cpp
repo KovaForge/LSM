@@ -400,9 +400,13 @@ int run(const std::vector<std::string>& argv, std::string* out, int64_t timeout_
 static std::vector<std::string> ssh_opts() {
     // -F /dev/null and IdentitiesOnly: the guest takes LSM's own key only. The user's ssh config
     // and agent can offer enough other keys to hit the guest's auth-attempt limit.
+    // One master connection carries every session: a new one costs about 20 ms instead of the
+    // 250 ms of a fresh handshake. The master outlives the command that started it for a while,
+    // and dies with the guest; the next command then starts a new one.
     return {"-F", "/dev/null", "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
             "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=10",
-            "-o", "ServerAliveCountMax=3"};
+            "-o", "ServerAliveCountMax=3", "-o", "ControlMaster=auto",
+            "-o", "ControlPath=" + runtime_dir() + "/ssh-%C", "-o", "ControlPersist=600"};
 }
 
 std::vector<std::string> ssh_argv(int port) {

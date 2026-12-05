@@ -2,6 +2,7 @@
 #include "qmp.hpp"
 
 #include <algorithm>
+#include <cstring>
 #include <memory>
 #include <set>
 #include <sstream>
@@ -41,13 +42,19 @@ void Streamer::capture_status(const std::string& message, bool rejected) {
 
 void Streamer::independent_watch() {
     capture_status("connecting to LSMCapture in macOS");
+    // LSM_PROTOCOL=1 behaves like LSM before protocol 2 (for comparisons).
+    const int newest = env("PROTOCOL") == "1" ? 1 : 2;
+    int version = newest;
     while (running()) {
         CaptureConnection video;
         std::string line, error;
         bool rejected = false;
-        if (video.connect(ssh_port_, true) && video.line(line, running_, 5000, 4096) && line == "H 1") {
+        if (video.connect(ssh_port_, true, version, running_, line) && line == "H 1") {
+            protocol_.store(version);
             watching_.store(true);
-            capture_status("independent window capture connected");
+            capture_status(std::string(version >= 2 ? "independent window capture connected" :
+                                                      "independent window capture connected (older LSMCapture: run lsm capture-setup)") +
+                           (video.over_vsock() ? " over vsock" : " over SSH"));
             after_connect();
             while (running() && video.line(line, running_, 5000, 2'000'000)) {
                 if (line == "K") continue;
@@ -61,6 +68,8 @@ void Streamer::independent_watch() {
                     }
                 } else if (line.starts_with("W ")) {
                     apply_window_list(line.substr(2));
+                } else if (line.starts_with("P ")) {
+                    try { focus_.store(static_cast<uint32_t>(std::stoul(line.substr(2)))); } catch (...) { focus_.store(0); }
                 } else if (line.starts_with("C ")) {
                     auto clip = b64_decode(line.substr(2));
                     {
@@ -81,32 +90,131 @@ void Streamer::independent_watch() {
                         break;
                     }
                     Win window;
-                    if (!lookup(header.wid, window) || !window.presented()) continue;
+                    if (!lookup(header.wid, window)) continue;
+                    if (window.normal()) keep_title_rows(header.wid, header.w, header.h, pixels.data(), 0, 0, header.w, header.h);
+                    if (!window.presented()) continue;
                     {
                         std::lock_guard lock(mu_);
                         ++wins_.at(header.wid).captured_frames;
                     }
-                    if (window.normal()) {
-                        std::lock_guard lock(frame_mu_);
-                        frames_[header.wid] = {header.w, header.h, pixels};
-                    }
                     out_.present(header.wid, header.w, header.h, std::move(pixels));
+                } else if (line.starts_with("R ")) {
+                    // Changed regions only: each is decoded into one buffer, rect after rect.
+                    RegionFrame frame;
+                    if (!frame.parse(line)) { error = "invalid region frame (" + line.substr(0, 60) + "); reconnecting"; break; }
+                    std::vector<PixelRect> rects;
+                    std::vector<uint8_t> pixels;
+                    std::string bytes;
+                    for (int i = 0; i < frame.count && error.empty(); ++i) {
+                        CaptureRegion region;
+                        if (!video.line(line, running_, 5000, 256) || !region.parse(line, frame.w, frame.h) ||
+                            !video.payload(bytes, region.size, running_, 5000)) {
+                            error = "invalid region; reconnecting";
+                            break;
+                        }
+                        const size_t at = pixels.size();
+                        pixels.resize(at + size_t(region.w) * region.h * 4);
+                        if (!region.decode(bytes, pixels.data() + at)) { error = "invalid region data; reconnecting"; break; }
+                        rects.push_back({region.x, region.y, region.w, region.h});
+                    }
+                    if (!error.empty()) break;
+                    Win window;
+                    if (rects.empty() || !lookup(frame.wid, window)) continue;
+                    size_t at = 0;
+                    for (const auto& r : rects) {
+                        keep_title_rows(frame.wid, frame.w, frame.h, pixels.data() + at, r.x, r.y, r.w, r.h);
+                        at += size_t(r.w) * r.h * 4;
+                    }
+                    if (!window.presented()) continue;
+                    {
+                        std::lock_guard lock(mu_);
+                        ++wins_.at(frame.wid).captured_frames;
+                    }
+                    out_.present_rects(frame.wid, frame.w, frame.h, std::move(rects), std::move(pixels));
                 } else {
                     error = line.starts_with("E ") ? line.substr(2) : "invalid capture message; reconnecting";
                     break;
                 }
             }
             watching_.store(false);
+            protocol_.store(0);
+            focus_.store(0);
             apply_window_list(kDisconnected);
         } else if (line.starts_with("E ")) {
-            rejected = true;
             error = line.substr(2);
+            // The previous session's writer may still be shutting down after disconnect.
+            rejected = error != "another capture session is connected";
+        } else if (version == 2 && line == "L" && running()) {
+            // The SSH relay connected, but the helper closed it without a greeting.
+            version = 1;
+            continue;
         }
+        version = newest;
         if (running()) {
             capture_status(error.empty() ? "LSMCapture is unavailable; retrying independent capture" : error, rejected);
-            for (int i = 0; i < 15 && running(); ++i) sleep_ms(100);
+            // Short: while macOS boots, every try fails within milliseconds.
+            for (int i = 0; i < 3 && running(); ++i) sleep_ms(100);
         }
     }
+}
+
+void Streamer::keep_title_rows(uint32_t wid, int w, int h, const uint8_t* px, int x0, int y0, int rw, int rh) {
+    // Enough rows for a title bar and toolbar at two pixels per point.
+    const int band = std::min(h, 160);
+    std::lock_guard lock(frame_mu_);
+    if (x0 == 0 && y0 == 0 && rw == w && rh == h) {
+        Frame& f = frames_[wid];
+        f.w = w;
+        f.h = band;
+        f.full_h = h;
+        f.px.assign(px, px + size_t(w) * band * 4);
+        return;
+    }
+    auto it = frames_.find(wid);
+    if (it == frames_.end() || it->second.w != w || it->second.full_h != h) return;
+    Frame& f = it->second;
+    for (int y = y0; y < std::min(y0 + rh, band); ++y)
+        std::memcpy(&f.px[(size_t(y) * w + x0) * 4], px + size_t(y - y0) * rw * 4, size_t(rw) * 4);
+}
+
+// The guest's own test (WindowScene.keyboard): the focused window, or a menu, popup or sheet
+// that hangs off it, and nothing modal in front of the window.
+bool Streamer::keyboard_target(uint32_t wid) const {
+    const uint32_t focus = focus_.load();
+    if (!focus || protocol_.load() < 2) return false;
+    std::lock_guard lock(mu_);
+    auto it = wins_.find(wid);
+    if (it == wins_.end() || it->second.kind == WindowKind::Tooltip) return false;
+    for (const auto& [id, w] : wins_)
+        if (w.parent == wid && w.modal) return false;
+    if (wid == focus) return true;
+    const Win& g = it->second;
+    if (g.kind != WindowKind::Menu && g.kind != WindowKind::Suggestion && !g.modal) return false;
+    uint32_t current = wid;
+    for (int depth = 0; depth < 16; ++depth) {
+        auto node = wins_.find(current);
+        if (node == wins_.end() || !node->second.parent) return false;
+        if (node->second.parent == focus) return true;
+        current = node->second.parent;
+    }
+    return false;
+}
+
+// A pointer position the guest would accept, worked out here: the window takes keyboard input
+// and no window LSM knows lies in front of it at that point.
+bool Streamer::direct_point(uint32_t wid, int x, int y, int& gx, int& gy) const {
+    if (!keyboard_target(wid)) return false;
+    std::lock_guard lock(mu_);
+    auto it = wins_.find(wid);
+    if (it == wins_.end()) return false;
+    const Win& g = it->second;
+    if (x < 0 || y < 0 || x >= g.w || y >= g.h) return false;
+    gx = g.x + x;
+    gy = g.y + y;
+    if (gx < 0 || gy < 0 || gx >= screen_w_ || gy >= screen_h_) return false;
+    for (const auto& [id, o] : wins_)
+        if (id != wid && o.z > g.z && gx >= o.x && gx < o.x + o.w && gy >= o.y && gy < o.y + o.h) return false;
+    return true;
 }
 
 void Streamer::resize_window(uint32_t wid, int w, int h) {
@@ -150,11 +258,12 @@ void Streamer::independent_input() {
         }
     };
     auto request = [&](const std::string& command) {
+        ++asked_;
         std::string reply;
         if (!watching()) { relay.reset(); return reply; }
         if (!relay) {
             relay = std::make_unique<CaptureConnection>();
-            if (!relay->connect(ssh_port_, false) || !relay->line(reply, running_, 1500, 128) || reply != "H 1") {
+            if (!relay->connect(ssh_port_, false, 1, running_, reply) || reply != "H 1") {
                 relay.reset();
                 return std::string();
             }
@@ -199,7 +308,10 @@ void Streamer::independent_input() {
         }
         if (event.kind == Input::Key) {
             if (event.down) {
-                if (authorize("key") && send(key_event(event.code, true))) keys.insert(event.code);
+                const bool here = keyboard_target(event.wid);
+                if (here) ++direct_;
+                if ((here || authorize("key")) && send(key_event(event.code, true)))
+                    keys.insert(event.code);
             } else if (keys.contains(event.code) && send(key_event(event.code, false))) {
                 keys.erase(event.code);
             }
@@ -209,6 +321,21 @@ void Streamer::independent_input() {
         if (event.kind == Input::Button && !event.down && !buttons.contains(event.button)) continue;
 
         int gx = 0, gy = 0;
+        // Moves and wheel turns: no question to the guest when the answer is known here. One the
+        // guest would refuse (a window without keyboard focus) is dropped.
+        if (event.kind != Input::Button && protocol_.load() >= 2) {
+            if (!direct_point(event.wid, event.x, event.y, gx, gy)) {
+                if (!keyboard_target(event.wid)) continue;
+            } else {
+                ++direct_;
+                auto events = absolute_events(gx, gy);
+                if (event.kind == Input::Wheel)
+                    for (int i = 0; i < event.count; ++i)
+                        events += "," + button_event(event.code, true) + "," + button_event(event.code, false);
+                send(events);
+                continue;
+            }
+        }
         auto point = [&] {
             std::istringstream answer(request("point " + id + " " + std::to_string(event.x) + " " + std::to_string(event.y)));
             std::string ok;

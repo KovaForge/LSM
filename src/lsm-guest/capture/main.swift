@@ -15,14 +15,15 @@ final class CaptureService {
         let output: WindowOutput
     }
 
-    private static func configuration(size: CGSize, pointPixelScale: CGFloat) -> SCStreamConfiguration {
+    private static func configuration(size: CGSize, pointPixelScale: CGFloat, fps: Int32) -> SCStreamConfiguration {
         let config = SCStreamConfiguration()
         let scale = min(max(pointPixelScale, 1), 4096 / max(size.width, size.height))
         config.width = max(1, Int((size.width * scale).rounded()))
         config.height = max(1, Int((size.height * scale).rounded()))
         config.pixelFormat = kCVPixelFormatType_32BGRA
-        config.minimumFrameInterval = CMTime(value: 1, timescale: 20)
-        config.queueDepth = 3
+        config.minimumFrameInterval = CMTime(value: 1, timescale: fps)
+        // One buffer can wait in the mailbox while the stream fills the next ones.
+        config.queueDepth = 4
         config.includeChildWindows = false
         config.ignoreShadowsSingleWindow = true
         config.ignoreGlobalClipSingleWindow = true
@@ -32,16 +33,25 @@ final class CaptureService {
     }
 
     private let scene = WindowScene()
+    private let waker = SceneWaker()
     private let log = Logger(subsystem: "org.lsm.capture", category: "capture")
     private let samples = DispatchQueue(label: "org.lsm.capture.samples", qos: .userInitiated)
     private var active: [CGWindowID: Active] = [:]
     private var failed: [CGWindowID: Date] = [:]
     private var mailbox: VideoMailbox?
+    // Protocol 2 (Linux asks with "VIDEO 2"): regions instead of whole frames, 60 frames a
+    // second, and the keyboard focus. Protocol 1 is what LSM before it understands.
+    private var version = 1
+    private var fps: Int32 { version >= 2 ? 60 : 20 }
 
     nonisolated func accept(_ peer: Connection) {
-        switch peer.line() {
+        let greeting = peer.line()
+        peer.receiveTimeout(0)
+        switch greeting {
         case "VIDEO 1":
-            Task { await capture(peer) }
+            Task { await capture(peer, version: 1) }
+        case "VIDEO 2":
+            Task { await capture(peer, version: 2) }
         case "INPUT 1":
             Task {
                 // SSH and socket reads must not block AppKit or the capture callbacks.
@@ -63,6 +73,8 @@ final class CaptureService {
         guard let mailbox, !mailbox.stopped else { return "NO" }
         let parts = line.split(separator: " ")
         guard parts.count >= 2, let id = CGWindowID(parts[1]) else { return "NO" }
+        // A click or a focus change can open a menu or a window: look at the scene right after.
+        if parts[0] != "key" { waker.kick() }
         switch parts[0] {
         case "focus": return scene.focus(id) ? "OK" : "NO"
         case "key": return scene.keyboard(id) ? "OK" : "NO"
@@ -80,8 +92,9 @@ final class CaptureService {
         }
     }
 
-    private func capture(_ peer: Connection) async {
+    private func capture(_ peer: Connection, version: Int) async {
         guard mailbox == nil else { _ = peer.send("E another capture session is connected"); return }
+        self.version = version
         guard CGPreflightScreenCaptureAccess(), AXIsProcessTrusted() else {
             _ = peer.send("E grant LSMCapture Screen Recording and Accessibility in macOS, then quit and reopen LSMCapture")
             return
@@ -90,20 +103,24 @@ final class CaptureService {
             _ = peer.send("E this macOS version cannot match Accessibility windows to capture IDs")
             return
         }
-        let box = VideoMailbox()
+        let box = VideoMailbox(partial: version >= 2)
         mailbox = box
         DispatchQueue.global(qos: .userInitiated).async { box.write(to: peer) }
         var previous = ""
         var clipCount = NSPasteboard.general.changeCount
         var errors = 0
+        var burst = Date.distantPast
+        var lastPacket = ""
+        waker.start()
         while !box.stopped {
             do {
                 let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
                 errors = 0
                 scene.update(content.windows)
                 let display = CGDisplayBounds(CGMainDisplayID())
-                let packet = "S \(Int(display.width)) \(Int(display.height))\nW " +
+                var packet = "S \(Int(display.width)) \(Int(display.height))\nW " +
                     scene.order.compactMap { scene.nodes[$0]?.description }.joined(separator: ";")
+                if version >= 2 { packet += "\nP \(scene.keyFocus)" }
                 await reconcile(box, scenePacket: packet, previous: &previous)
                 let pasteboard = NSPasteboard.general
                 if pasteboard.changeCount != clipCount {
@@ -120,8 +137,13 @@ final class CaptureService {
                     break
                 }
             }
-            try? await Task.sleep(for: .milliseconds(120))
+            // After a change, look again soon: a window can be reported before WindowServer lists
+            // it on screen. Otherwise sleep until something changes.
+            if previous != lastPacket { burst = Date(timeIntervalSinceNow: 0.4) }
+            lastPacket = previous
+            if await waker.wait(burst > Date() ? 40 : 300) { burst = Date(timeIntervalSinceNow: 0.4) }
         }
+        waker.stop()
         box.finish()
         for value in active.values { try? await value.stream.stopCapture() }
         active.removeAll()
@@ -143,7 +165,7 @@ final class CaptureService {
             // deliver no frames at all while an edge is dragged.
             if size != value.dimensions {
                 active[id]?.dimensions = size
-                resizing.append((id, value, Self.configuration(size: size, pointPixelScale: value.pointPixelScale)))
+                resizing.append((id, value, Self.configuration(size: size, pointPixelScale: value.pointPixelScale, fps: fps)))
             }
         }
         failed = failed.filter { scene.nodes[$0.key] != nil }
@@ -153,7 +175,7 @@ final class CaptureService {
             let filter = SCContentFilter(desktopIndependentWindow: node.source)
             let size = node.bounds.size
             let pointPixelScale = CGFloat(filter.pointPixelScale)
-            let config = Self.configuration(size: size, pointPixelScale: pointPixelScale)
+            let config = Self.configuration(size: size, pointPixelScale: pointPixelScale, fps: fps)
             let token = UUID()
             let output = WindowOutput(id: id, token: token, mailbox: box) { [weak self] id, token, error in
                 Task { @MainActor in self?.streamFailed(id, token: token, error: error) }
@@ -224,7 +246,32 @@ do {
                 break
             }
             let peer = Connection(fd)
-            DispatchQueue.global().async { service.accept(peer) }
+            DispatchQueue.global().async {
+                peer.receiveTimeout(5)
+                service.accept(peer)
+            }
+        }
+    }
+    if let vsock = listenVsock() {
+        if let token = writeToken(directory + "/token") {
+            DispatchQueue.global().async {
+                defer { close(vsock) }
+                while true {
+                    let fd = accept(vsock, nil, nil)
+                    if fd < 0 {
+                        if errno == EINTR { continue }
+                        break
+                    }
+                    let peer = Connection(fd)
+                    DispatchQueue.global().async {
+                        peer.receiveTimeout(5)
+                        guard peer.line() == "AUTH " + token else { return }
+                        service.accept(peer)
+                    }
+                }
+            }
+        } else {
+            close(vsock)
         }
     }
     NSApplication.shared.run()

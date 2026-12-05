@@ -54,6 +54,21 @@ bool ssh_ready(int timeout_ms = 15000) {
     return run(a, nullptr, timeout_ms) == 0;
 }
 
+// Shuts macOS down from inside, then lets reims-ctl clean up. The ACPI power button alone can
+// leave macOS waiting until reims-ctl powers it off after 90 s, and after such a hard stop the
+// next login waits 60 s on macOS's "reopen windows" warning.
+bool stop_runtime() {
+    std::string r;
+    QmpClient(vm_dir(kVm) + "/qmp.sock").execute("{\"execute\":\"cont\"}", r);   // a paused guest can't shut down
+    if (vm_running() && ssh_ready(5000)) {
+        auto a = ssh_argv(kSshPort);
+        a.push_back("sudo -n /sbin/shutdown -h now >/dev/null 2>&1");
+        run(a, nullptr, 10000);
+        for (int i = 0; i < 450 && vm_running(); ++i) sleep_ms(100);
+    }
+    return !vm_running() || reims("stop", {kVm}) == 0;
+}
+
 // LSM's QEMU options: frames pushed by QEMU's VNC server,
 // zero writes stored as nothing, two QMP sockets of LSM's own (input, frame capture), and no
 // window for macOS's own screen once it is set up.
@@ -83,9 +98,13 @@ void apply_profile() {
     if (fs::exists(lsm_root() + "/runtime-ready") && toml.find("REIMS_VGPU_WINDOW = \"0\"") == std::string::npos)
         reims("set", {kVm, "--env", "REIMS_VGPU_WINDOW=0"});
     const std::string cap = qmp_socket(kVm, "cap");
-    if (toml.find(cap) == std::string::npos)
+    // vsock carries LSMCapture's frames (see independent_capture.hpp) where the host has it.
+    const std::string vsock = "vhost-vsock-pci,guest-cid=" + std::to_string(kVsockCid);
+    const bool can_vsock = access("/dev/vhost-vsock", R_OK | W_OK) == 0;
+    if (toml.find(cap) == std::string::npos || (can_vsock && toml.find(vsock) == std::string::npos))
         reims("set", {kVm, "--extra-args", "-vnc 127.0.0.1:15,display=gfx -set drive.disk.detect-zeroes=on -qmp unix:" +
-                    qmp_socket(kVm, "in") + ",server=on,wait=off -qmp unix:" + cap + ",server=on,wait=off"});
+                    qmp_socket(kVm, "in") + ",server=on,wait=off -qmp unix:" + cap + ",server=on,wait=off" +
+                    (can_vsock ? " -device " + vsock : "")});
 }
 
 bool ensure_running() {
@@ -98,16 +117,24 @@ bool ensure_running() {
         std::string want = wanted_resolution(host_area());
         if (!want.empty() && want != current_resolution() && env("KEEP_RESOLUTION").empty()) {
             log_line("lsm", "restarting macOS for this monitor (" + want + "); LSM_KEEP_RESOLUTION=1 skips this");
-            std::string r;
-            QmpClient(vm_dir(kVm) + "/qmp.sock").execute("{\"execute\":\"cont\"}", r);
-            reims("stop", {kVm});
+            stop_runtime();
         }
     }
     if (!vm_running()) {
         apply_profile();
         log_line("lsm", "starting the macOS runtime");
         std::string out;
-        if (reims("start", {kVm}, &out) != 0) { std::cerr << out << "\nThe macOS runtime didn't start.\n"; return false; }
+        bool started = false;
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            if (reims("start", {kVm}, &out) == 0) {
+                started = true;
+                break;
+            }
+            // After a clean shutdown, QMP can close before systemd releases QEMU's scope.
+            if (out.find("though its pid file names no running QEMU") == std::string::npos) break;
+            if (attempt < 2) sleep_ms(300);
+        }
+        if (!started) { std::cerr << out << "\nThe macOS runtime didn't start.\n"; return false; }
     } else {
         std::string r;
         QmpClient(vm_dir(kVm) + "/qmp.sock").execute("{\"execute\":\"cont\"}", r);   // paused: resume
@@ -172,6 +199,25 @@ int listen_control() {
 // Sends a request to a running `lsm run`. Returns false when none is running.
 bool request(const std::string& line, std::string& reply) { return session_request(line, reply); }
 
+int cmd_pause() {
+    std::string reply;
+    session_request("quit", reply, 2000);
+    const auto deadline = now_ms() + 5000;
+    while (session_request("status", reply, 250)) {
+        if (now_ms() >= deadline) {
+            std::cerr << "The LSM window session did not close. macOS is still running.\n";
+            return 1;
+        }
+        reply.clear();
+        sleep_ms(50);
+    }
+    if (!QmpClient(vm_dir(kVm) + "/qmp.sock").execute(R"({"execute":"stop"})", reply)) {
+        std::cerr << "Could not pause macOS. Is the runtime running?\n";
+        return 1;
+    }
+    return 0;
+}
+
 CaptureMode configured_capture_mode() {
     return setting("capture-mode") == "independent" ? CaptureMode::Independent : CaptureMode::DesktopCrop;
 }
@@ -201,7 +247,7 @@ int cmd_run(const std::vector<std::string>& apps, CaptureMode mode = configured_
     if (!view.init(err)) { std::cerr << "SDL: " << err << "\n"; return 1; }
     Streamer st(view, kVm, kSshPort, mode);
     view.attach(&st);
-    st.start();
+    st.start(apps);
     int ls = listen_control();
     std::thread srv;
     if (ls >= 0) srv = std::thread(serve, std::ref(st), std::ref(view), ls);
@@ -210,13 +256,14 @@ int cmd_run(const std::vector<std::string>& apps, CaptureMode mode = configured_
         launch = std::thread([&st, apps] {
             if (const auto error = wait_for_capture(st, 3000); !error.empty()) {
                 if (st.running()) log_line("lsm", "couldn't open apps: " + error);
-                return;
+            } else {
+                for (auto& a : apps) {
+                    if (!st.running() || !st.watching()) break;
+                    std::string e;
+                    if (!st.launch_app(a, e)) log_line("lsm", "couldn't open " + a + ": " + e);
+                }
             }
-            for (auto& a : apps) {
-                if (!st.running() || !st.watching()) break;
-                std::string e;
-                if (!st.launch_app(a, e)) log_line("lsm", "couldn't open " + a + ": " + e);
-            }
+            st.initial_launch_complete();
         });
     }
     log_line("lsm", "waiting for macOS (first start can take a minute); Ctrl+C to quit (the runtime keeps running)");
@@ -464,6 +511,9 @@ int cmd_config(const std::vector<std::string>& rest) {
         {"inline-modals", {"on", "off"},
          "on (experimental): show attached modal dialogs inside their app's window in independent capture.\n"
          "    off: show those dialogs in separate windows. Takes effect at the next `lsm run`."},
+        {"preload-apps", {"3", "0", "1", "2", "4", "5", "6", "7", "8", "9"},
+         "how many of the Mac apps opened last to start hidden when the window session connects,\n"
+         "    so opening them takes a fraction of a second. 0 turns it off. Costs memory in macOS."},
         {"start-at-login", {"no", "yes"},
          "yes: start macOS when you log in, so Mac apps open in seconds. Apps set to open at login\n"
          "    (lsm app <bundle> login on) start macOS anyway."},
@@ -512,6 +562,7 @@ void usage() {
         "  lsm run [--independent|--desktop-crop] [app ...]  show macOS app windows\n"
         "  lsm capture-setup              install the independent capture helper in macOS\n"
         "  lsm disconnect                 close the window session; keep macOS running\n"
+        "  lsm pause                      close the window session and pause macOS until lsm open or run\n"
         "  lsm status                     show capture mode and current guest windows\n"
         "  lsm open <app>                 open a Mac app: bundle id (com.apple.Safari), name, or /path\n"
         "  lsm install <file>             install a .dmg/.pkg/.zip/.app into the runtime\n"
@@ -540,7 +591,7 @@ int main(int argc, char** argv) {
     const std::string cmd = args[0];
     std::vector<std::string> rest(args.begin() + 1, args.end());
     // These take no arguments: `lsm stop --help` must not shut macOS down.
-    for (const char* bare : {"doctor", "status", "stop", "integration", "disconnect"})
+    for (const char* bare : {"doctor", "status", "pause", "stop", "integration", "disconnect"})
         if (cmd == bare && !rest.empty()) { usage(); return 2; }
     if (cmd == "doctor") return cmd_doctor();
     if (cmd == "setup") {
@@ -610,11 +661,11 @@ int main(int argc, char** argv) {
     }
     if (cmd == "config") return cmd_config(rest);
     if (cmd == "disconnect") { std::string r; request("quit", r); return 0; }
+    if (cmd == "pause") return cmd_pause();
     if (cmd == "stop") {
         std::string r;
         request("quit", r);   // close the window session first
-        QmpClient(vm_dir(kVm) + "/qmp.sock").execute("{\"execute\":\"cont\"}", r);   // a paused guest can't hear the power button
-        return reims("stop", {kVm}) == 0 ? 0 : 1;
+        return stop_runtime() ? 0 : 1;
     }
     usage();
     return 1;

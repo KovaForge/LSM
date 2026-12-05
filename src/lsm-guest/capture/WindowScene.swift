@@ -74,12 +74,21 @@ final class WindowScene {
     private typealias WindowIDFunction = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
     private let windowID: WindowIDFunction? = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "_AXUIElementGetWindow")
         .map { unsafeBitCast($0, to: WindowIDFunction.self) }
-    private let system = AXUIElementCreateSystemWide()
+    private let system: AXUIElement = {
+        let element = AXUIElementCreateSystemWide()
+        // The helper uses this timeout for observers and window elements returned by AX,
+        // too. An app still launching must not hold up the whole scene for seconds.
+        AXUIElementSetMessagingTimeout(element, 0.1)
+        return element
+    }()
     private var axByID: [CGWindowID: AXWindow] = [:]
     private var inWindow: [CGWindowID: CGWindowID] = [:]
     private var lastDocument: [pid_t: CGWindowID] = [:]
     private(set) var order: [CGWindowID] = []
     private(set) var nodes: [CGWindowID: WindowNode] = [:]
+    // The window that gets keyboard input: the front app's focused window, an overlay's
+    // document in its place. Linux checks keys and pointer moves against it without asking.
+    private(set) var keyFocus: CGWindowID = 0
     private var skipped = Set<CGWindowID>()
     private var focusedOnce = Set<CGWindowID>()
     private var frames: [CGWindowID: CGRect] = [:]
@@ -94,9 +103,7 @@ final class WindowScene {
     }
 
     private func appElement(_ pid: pid_t) -> AXUIElement {
-        let app = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(app, 0.1)
-        return app
+        AXUIElementCreateApplication(pid)
     }
 
     private func record(_ ax: AXUIElement, under container: CGWindowID = 0, depth: Int = 0) {
@@ -292,6 +299,8 @@ final class WindowScene {
         }
         focusedOnce.formIntersection(candidates.map(\.windowID))
         nodes = next
+        let front = frontPID.flatMap { focused[$0] } ?? 0
+        keyFocus = next[front]?.kind == .overlay ? next[front]?.parent ?? 0 : (next[front] != nil ? front : 0)
         order = ids.filter { next[$0] != nil }
         order += next.keys.filter { !order.contains($0) }.sorted()
     }

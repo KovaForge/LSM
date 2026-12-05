@@ -29,6 +29,7 @@ Run these from a second terminal.
 | `lsm desktop <bundle> [name]` | Adds an app menu entry for a Mac app. `--remove` takes it away. |
 | `lsm shell [command]` | Opens a shell, or runs one command, inside the runtime. |
 | `lsm status` | Prints the window session as JSON. |
+| `lsm pause` | Closes the window session and pauses macOS in memory. `lsm open` and `lsm run` resume it. Jobs inside macOS stop running while paused. |
 | `lsm stop` | Shuts the runtime down. |
 
 ## Install an app

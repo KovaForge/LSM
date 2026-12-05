@@ -21,3 +21,13 @@ add_test(NAME window-scene COMMAND lsm-window-scene-test)
 add_executable(lsm-capture-frame-test capture_frame.cpp)
 target_link_libraries(lsm-capture-frame-test PRIVATE lsm-capture-frame)
 add_test(NAME capture-frame COMMAND lsm-capture-frame-test)
+
+# Benchmarks against a running macOS runtime (not run by ctest).
+add_executable(lsm-capture-check bench/capture_check.cpp)
+target_compile_options(lsm-capture-check PRIVATE -Wall -Wextra)
+target_include_directories(lsm-capture-check PRIVATE ${PROJECT_SOURCE_DIR}/src/lsm)
+target_link_libraries(lsm-capture-check PRIVATE lsmcore lsm-capture-frame)
+
+add_executable(lsm-session-bench bench/session_bench.cpp)
+target_compile_options(lsm-session-bench PRIVATE -Wall -Wextra)
+target_link_libraries(lsm-session-bench PRIVATE lsm-session)
