@@ -157,12 +157,13 @@ jobs:
 
           | File | For |
           | --- | --- |
+          | \`LSM-Installer-${VERSION}-x86_64.run\` | **Start here.** Any x86-64 distro: allow executing it, open it, follow the LSM app (no terminal) |
           | \`lsm_${VERSION}_amd64.deb\` | Ubuntu 22.04+, Debian 12+: \`sudo apt install ./lsm_${VERSION}_amd64.deb\` |
           | \`lsm-${VERSION}.x86_64.rpm\` | Fedora 43+: \`sudo dnf install ./lsm-${VERSION}.x86_64.rpm\` |
           | \`LSM-${VERSION}-x86_64.AppImage\` | Any x86-64 distro with glibc 2.34+, including Arch |
           | \`LSM-linux-x86_64.tar.gz\` | Relocatable archive, run \`runtime-deps.sh\` inside |
 
-          Install [Reims](https://github.com/steelbrain/reims-vgpu#install-reims-ctl) separately, then run \`lsm doctor\`.
+          The LSM app installs [Reims](https://github.com/steelbrain/reims-vgpu) for you (\`lsm prepare\`), then sets up macOS.
           Check downloads with \`sha256sum -c SHA256SUMS\` and \`gh attestation verify <file> -R ${GH_REPO}\`.
           EOF
           gh release create "$tag" dist/* --target "$GITHUB_SHA" --prerelease \

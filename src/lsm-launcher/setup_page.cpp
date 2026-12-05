@@ -5,6 +5,8 @@
 #include "util.hpp"
 
 #include <signal.h>
+#include <grp.h>
+#include <sys/utsname.h>
 #include <unistd.h>
 
 #include <chrono>
@@ -80,6 +82,9 @@ struct Page {
 
 Page* P = nullptr;
 
+void fill_checks();
+void fill_checks_soon();
+
 GtkWidget* lbl(const std::string& text, const char* css = nullptr, float xalign = 0.0f) {
     GtkWidget* l = gtk_label_new(text.c_str());
     gtk_label_set_xalign(GTK_LABEL(l), xalign);
@@ -148,7 +153,58 @@ struct Check {
     bool ok;
     bool blocking;     // setup can't run without it
     std::string title, sub;
+    std::string action = {};   // a button that fixes it: "reims" or "kvm"
+    bool busy = false;         // being fixed right now
 };
+
+// $LSM_ROOT/prepare-status, written by lsm-prepare.sh.
+struct PrepareStatus {
+    bool have = false;
+    std::string state, text;
+    pid_t pid = 0;
+};
+
+PrepareStatus read_prepare_status() {
+    PrepareStatus ps;
+    std::ifstream f(lsm_root() + "/prepare-status");
+    for (std::string line; std::getline(f, line);) {
+        const auto eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        const std::string k = line.substr(0, eq), v = line.substr(eq + 1);
+        if (k == "state") ps.state = v;
+        else if (k == "text") ps.text = v;
+        else if (k == "pid") ps.pid = static_cast<pid_t>(std::atoi(v.c_str()));
+        ps.have = true;
+    }
+    if (ps.state == "running" && (ps.pid <= 0 || kill(ps.pid, 0) != 0)) { ps.state = "failed"; ps.text = "Installing Reims stopped."; }
+    return ps;
+}
+
+std::string prepare_log_path() { return lsm_root() + "/prepare.log"; }
+
+void install_reims() {
+    std::error_code ec;
+    fs::create_directories(lsm_root(), ec);
+    { std::ofstream log(prepare_log_path(), std::ios::app); log << "\n---- started from the LSM app ----\n"; }
+    if (!P->hooks.spawn({"prepare"}, prepare_log_path())) P->hooks.toast("Couldn't start lsm prepare.", true);
+    fill_checks_soon();
+}
+
+// Adds you to the kvm group. A window asks for the password (polkit); the group counts after the next login.
+void fix_kvm() {
+    const char* user = g_get_user_name();
+    const char* argv[] = {"pkexec", "usermod", "-aG", "kvm", user, nullptr};
+    GError* err = nullptr;
+    gint status = 0;
+    if (!g_spawn_sync(nullptr, const_cast<char**>(argv), nullptr, G_SPAWN_SEARCH_PATH, nullptr, nullptr, nullptr, nullptr, &status, &err) ||
+        !g_spawn_check_wait_status(status, nullptr)) {
+        P->hooks.toast("Couldn't add you to the kvm group. Run: sudo usermod -aG kvm $USER", true);
+        if (err) g_error_free(err);
+    } else {
+        P->hooks.toast("Done. Log out and back in, then open LSM again.", false);
+    }
+    fill_checks_soon();
+}
 
 std::vector<Check> run_checks() {
     std::vector<Check> c;
@@ -158,16 +214,31 @@ std::vector<Check> run_checks() {
                      : fs::exists("/dev/kvm") ? "/dev/kvm exists, but you can't use it. Add yourself to the kvm group "
                                                 "(sudo usermod -aG kvm $USER), then log out and in."
                                               : "/dev/kvm is missing. Turn on virtualization (VT-x or AMD-V) in the "
-                                                "firmware settings and load the kvm module."});
+                                                "firmware settings and load the kvm module.",
+                 !kvm && fs::exists("/dev/kvm") && getgrnam("kvm") ? "kvm" : ""});
+    struct utsname un{};
+    uname(&un);
+    int kmaj = 0, kmin = 0;
+    std::sscanf(un.release, "%d.%d", &kmaj, &kmin);
+    const bool kernel = kmaj > 7 || (kmaj == 7 && kmin >= 2);
+    c.push_back({kernel, true, "Linux kernel",
+                 kernel ? std::string("Linux ") + un.release + "."
+                        : std::string("This PC runs Linux ") + un.release + ". macOS needs Linux 7.2 or newer. "
+                          "Update the kernel with your distro's updater, restart, then open LSM again."});
     std::string reims = reims_ctl_bin();
     bool have_reims = reims.find('/') != std::string::npos ? access(reims.c_str(), X_OK) == 0 : false;
     if (!have_reims) {
         if (char* p = g_find_program_in_path(reims.c_str())) { reims = p; have_reims = true; g_free(p); }
     }
-    c.push_back({have_reims, true, "Reims (reims-ctl)",
-                 have_reims ? reims + " runs the macOS VM."
-                            : "LSM runs macOS through Reims. Install it: git clone https://github.com/steelbrain/reims-vgpu "
-                              "&& reims-vgpu/scripts/install-ctl.sh"});
+    const PrepareStatus ps = read_prepare_status();
+    const bool installing = !have_reims && ps.state == "running";
+    std::string reims_sub = reims + " runs the macOS VM.";
+    if (!have_reims)
+        reims_sub = installing ? ps.text + ". You can close this window; it keeps going."
+                  : ps.state == "failed" ? "That didn't work: " + ps.text
+                  : "LSM runs macOS through Reims, which has to be built on this PC once. It takes 20 to 60 minutes "
+                    "and asks for your password.";
+    c.push_back({have_reims, true, "Reims (runs macOS)", reims_sub, have_reims || installing ? "" : "reims", installing});
     const std::string guest = guest_scripts_dir() + "/provision/lsm-offline-setup.sh";
     const bool have_guest = fs::exists(guest);
     c.push_back({have_guest, true, "LSM's macOS scripts",
@@ -203,6 +274,20 @@ GtkWidget* check_row(const Check& c) {
     gtk_box_append(GTK_BOX(t), lbl(c.title, "title"));
     gtk_box_append(GTK_BOX(t), lbl(c.sub, "sub"));
     gtk_box_append(GTK_BOX(r), t);
+    if (c.busy) {
+        GtkWidget* sp = gtk_spinner_new();
+        gtk_spinner_start(GTK_SPINNER(sp));
+        gtk_widget_set_valign(sp, GTK_ALIGN_CENTER);
+        gtk_box_append(GTK_BOX(r), sp);
+    } else if (!c.action.empty()) {
+        const bool again = c.action == "reims" && read_prepare_status().state == "failed";
+        GtkWidget* b = gtk_button_new_with_label(c.action == "kvm" ? "Fix it" : again ? "Try again" : "Install");
+        gtk_widget_set_valign(b, GTK_ALIGN_CENTER);
+        gtk_widget_add_css_class(b, "suggested-action");
+        if (c.action == "kvm") g_signal_connect(b, "clicked", G_CALLBACK(+[](GtkButton*, gpointer) { fix_kvm(); }), nullptr);
+        else g_signal_connect(b, "clicked", G_CALLBACK(+[](GtkButton*, gpointer) { install_reims(); }), nullptr);
+        gtk_box_append(GTK_BOX(r), b);
+    }
     return r;
 }
 
@@ -216,6 +301,10 @@ void fill_checks() {
     }
     gtk_widget_set_sensitive(P->check_next, !P->checks_blocking);
     gtk_button_set_label(GTK_BUTTON(P->check_next), P->checks_blocking ? "Fix the red items first" : "Continue");
+}
+
+void fill_checks_soon() {
+    g_timeout_add(400, [](gpointer) -> gboolean { fill_checks(); return G_SOURCE_REMOVE; }, nullptr);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -442,8 +531,24 @@ GtkWidget* page_frame(GtkWidget* content) {
     return scroll;
 }
 
-GtkWidget* heading(GtkWidget* box, const std::string& eyebrow, const std::string& title, const std::string& sub, GtkWidget** title_out = nullptr, GtkWidget** sub_out = nullptr) {
-    gtk_box_append(GTK_BOX(box), lbl(eyebrow, "lsm-eyebrow"));
+// "Step 2 of 3" over three segments, the finished ones filled.
+GtkWidget* step_header(int step) {
+    GtkWidget* col = vbox(6);
+    GtkWidget* segs = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+    for (int i = 1; i <= 3; ++i) {
+        GtkWidget* seg = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+        gtk_widget_set_size_request(seg, 28, 4);
+        gtk_widget_add_css_class(seg, i <= step ? "lsm-seg-on" : "lsm-seg");
+        gtk_box_append(GTK_BOX(segs), seg);
+    }
+    gtk_widget_set_halign(segs, GTK_ALIGN_START);
+    gtk_box_append(GTK_BOX(col), segs);
+    gtk_box_append(GTK_BOX(col), lbl("Step " + std::to_string(step) + " of 3", "lsm-eyebrow"));
+    return col;
+}
+
+GtkWidget* heading(GtkWidget* box, int step, const std::string& title, const std::string& sub, GtkWidget** title_out = nullptr, GtkWidget** sub_out = nullptr) {
+    gtk_box_append(GTK_BOX(box), step_header(step));
     GtkWidget* t = lbl(title, "lsm-setup-title");
     gtk_box_append(GTK_BOX(box), t);
     GtkWidget* s = lbl(sub, "lsm-setup-sub");
@@ -481,7 +586,7 @@ GtkWidget* button(const char* text, const char* css, GCallback cb) {
 
 GtkWidget* build_check_page() {
     GtkWidget* box = vbox(6);
-    heading(box, "SETUP · 1 OF 3", "Set up macOS",
+    heading(box, 1, "Set up macOS",
             "LSM downloads macOS from Apple and installs it in a virtual machine, without you doing anything. "
             "It takes one to two hours, and you can keep using your PC. First, a quick check of this PC.");
     P->checks = vbox(0);
@@ -502,7 +607,7 @@ GtkWidget* build_check_page() {
 
 GtkWidget* build_folder_page() {
     GtkWidget* box = vbox(6);
-    heading(box, "SETUP · 2 OF 3", "Where macOS goes",
+    heading(box, 2, "Where macOS goes",
             "macOS's virtual disk grows to about 60 GB. Pick a drive with room to spare. The download is kept, "
             "so a second setup doesn't download it again.");
     GtkWidget* rows = vbox(0);
@@ -540,7 +645,7 @@ GtkWidget* build_folder_page() {
 
 GtkWidget* build_progress_page() {
     GtkWidget* box = vbox(6);
-    heading(box, "SETUP · 3 OF 3", "Setting up macOS", "", &P->p_title, &P->p_sub);
+    heading(box, 3, "Setting up macOS", "", &P->p_title, &P->p_sub);
 
     GtkWidget* cols = hbox(28);
     gtk_widget_set_margin_top(cols, 16);
@@ -638,7 +743,10 @@ GtkWidget* build_progress_page() {
 }
 
 const char* kSetupCss = R"CSS(
-.lsm-eyebrow { font-family: monospace; font-size: 0.78em; letter-spacing: 0.08em; opacity: 0.55; }
+.lsm-eyebrow { font-size: 0.85em; opacity: 0.6; }
+.lsm-seg, .lsm-seg-on { border-radius: 2px; }
+.lsm-seg { background: alpha(currentColor, 0.18); }
+.lsm-seg-on { background: @theme_selected_bg_color; }
 .lsm-setup-title { font-size: 1.6em; font-weight: 700; }
 .lsm-setup-sub { opacity: 0.75; }
 .lsm-setup-row { padding: 12px 0; border-bottom: 1px solid alpha(currentColor, 0.1); }
@@ -697,6 +805,13 @@ void setup_page_update() {
     // Any run this window or another started, or one that ended: the progress page shows it.
     const bool show = P->launched_ms || (have && (alive || st.state == "failed" || st.state == "running" || st.state == "done"));
     const char* page = gtk_stack_get_visible_child_name(GTK_STACK(P->stack));
+    // Installing Reims runs on the check page; keep it current and re-check when it ends.
+    if (page && std::string(page) == "check") {
+        static std::string last_seen;
+        const PrepareStatus ps = read_prepare_status();
+        const std::string seen = ps.state + "|" + ps.text;
+        if (seen != last_seen) { last_seen = seen; fill_checks(); }
+    }
     if (show && page && std::string(page) != "folder") {
         gtk_stack_set_visible_child_name(GTK_STACK(P->stack), "progress");
         show_progress(st, have, alive);

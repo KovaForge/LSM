@@ -65,11 +65,11 @@ The long version, including ideas I haven't committed to, is on the [roadmap pag
 
 ## Install
 
-You need an x86-64 host with kernel 7.2 or newer, a working Vulkan driver, access to `/dev/kvm` and `/dev/udmabuf`, about 70 GB of free disk, and ideally 16 GB of RAM. Install [Reims](https://github.com/steelbrain/reims-vgpu#install-reims-ctl) first in every case.
+You need an x86-64 host with kernel 7.2 or newer, a working Vulkan driver, access to `/dev/kvm` and `/dev/udmabuf`, about 70 GB of free disk, and ideally 16 GB of RAM. 
 
 ### From a release (alpha)
 
-Every push to `main` publishes a [prerelease](https://github.com/janoschbl/LSM/releases) with these files:
+Every push to `main` publishes a [prerelease](https://github.com/janoschbl/LSM/releases). Download **`LSM-Installer-<version>-x86_64.run`**, allow executing it in your file manager (or run `sh LSM-Installer-*.run`), and open it. It installs LSM and opens the LSM app, which installs Reims for you, fixes KVM access, then sets up macOS. No terminal needed. The other files:
 
 ```sh
 sudo apt install ./lsm_<version>_amd64.deb          # Ubuntu 22.04+, Debian 12+
@@ -83,6 +83,8 @@ On Arch and Omarchy, `packaging/arch/PKGBUILD` builds a native package: `cd pack
 Check the download with `sha256sum -c SHA256SUMS` and `gh attestation verify <file> -R janoschbl/LSM`. Details are in the [install guide](https://janoschbl.github.io/LSM/install.html).
 
 ### From source
+
+Source builds need [Reims](https://github.com/steelbrain/reims-vgpu#install-reims-ctl) too; `lsm prepare` installs it.
 
 ```sh
 # build dependencies and the GPU layer (Omarchy)

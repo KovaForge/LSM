@@ -57,3 +57,8 @@ image="$out/LSM-$version-x86_64.AppImage"
 mksquashfs "$appdir" "$tools/lsm.squashfs" -root-owned -noappend -no-xattrs -comp zstd -quiet
 cat "$tools/runtime" "$tools/lsm.squashfs" > "$image"
 chmod 755 "$image"
+
+# The installer for people who do not use a terminal: a shell script with the archive appended.
+installer="$out/LSM-Installer-$version-x86_64.run"
+cat "$here/installer.sh" "$out/LSM-linux-x86_64.tar.gz" > "$installer"
+chmod 755 "$installer"
