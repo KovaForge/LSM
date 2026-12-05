@@ -48,6 +48,7 @@ private:
         int64_t resized_ms = 0;      // last Linux resize: the frame lags it, so draw it 1:1
         SDL_HitTestResult edge = SDL_HITTEST_NORMAL;   // resize handle under the last press
         double density = 1;          // texture pixels per point
+        uint8_t chrome_bg[3] = {236, 236, 236};   // title bar colour next to the traffic lights
         int requested_w = 0, requested_h = 0;
         int frame_w = 0, frame_h = 0;  // guest points represented by the last frame
         int tw = 0, th = 0;          // texture size
@@ -89,6 +90,7 @@ private:
     std::pair<int, int> popup_position(const HostWin& parent, const GuestWindow& popup, double scale) const;
     void flush_resizes();
     void redraw(HostWin& hw);
+    void draw_traffic_lights(HostWin& hw, const SDL_FRect& dst);
     void resize(HostWin& hw, int w, int h);
     void find_addr(HostWin& hw);
     void float_window(HostWin& hw);

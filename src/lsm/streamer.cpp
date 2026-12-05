@@ -501,6 +501,7 @@ void Streamer::apply_window_list(const std::string& list) {
                 g.independent = true;
                 g.modal = f[12] == "1";
                 if (f.size() > 13) g.title = f[13];
+                if (f.size() > 14) g.buttons = parse_buttons(f[14]);
             }
             if (seen.contains(g.wid)) continue;
             g.z = static_cast<int>(order.size());
@@ -563,7 +564,7 @@ void Streamer::apply_window_list(const std::string& list) {
                              g.title != s.title || g.kind != s.kind || g.modal != s.modal;
                 g.x = s.x; g.y = s.y; g.w = s.w; g.h = s.h; g.layer = s.layer; g.z = s.z;
                 g.parent = s.parent; g.system_overlay = s.system_overlay; g.embedded = s.embedded;
-                g.kind = s.kind; g.modal = s.modal; g.title = std::move(s.title);
+                g.kind = s.kind; g.modal = s.modal; g.title = std::move(s.title); g.buttons = std::move(s.buttons);
                 if (was_presented && !g.presented()) gone.push_back(wid);
                 if (g.presented() && (moved || !was_presented)) { g.changed_ms = now_ms(); changed.push_back(g); }
             }
@@ -1326,44 +1327,26 @@ void Streamer::close_window(uint32_t wid) {
     queue(key_ev("meta_l", false));
 }
 
-// Yellow or green traffic light under (x, y), in points; Content if neither.
-Streamer::Hit Streamer::traffic_light(uint32_t wid, const Win& g, int x, int y) {
-    std::lock_guard<std::mutex> lk(frame_mu_);
-    auto it = frames_.find(wid);
-    if (it == frames_.end() || g.w <= 0 || g.h <= 0) return Hit::Content;
-    const Frame& f = it->second;
-    const double k = double(f.w) / g.w;
-    const int cx = static_cast<int>(x * k), cy = static_cast<int>(y * double(f.h) / g.h), r = std::max(1, static_cast<int>(5 * k));
-    int yellow = 0, green = 0, total = 0;
-    for (int yy = cy - r; yy <= cy + r; ++yy)
-        for (int xx = cx - r; xx <= cx + r; ++xx) {
-            if (xx < 0 || yy < 0 || xx >= f.w || yy >= f.h) continue;
-            const uint8_t* q = &f.px[(static_cast<size_t>(yy) * f.w + xx) * 4];   // BGRA
-            ++total;
-            if (q[2] > 220 && q[1] > 150 && q[1] < 215 && q[0] < 110) ++yellow;
-            else if (q[2] < 130 && q[1] > 160 && q[0] < 130) ++green;
-        }
-    if (total && yellow * 3 >= total) return Hit::Minimize;
-    if (total && green * 3 >= total) return Hit::Zoom;
-    return Hit::Content;
-}
-
 Streamer::Hit Streamer::hit_test(uint32_t wid, int x, int y) {
     Win g;
     if (!lookup(wid, g) || !g.is_toplevel() || g.is_setup_assistant()) return Hit::Content;
-    const bool at_min = (x - g.min_x) * (x - g.min_x) + (y - g.min_y) * (y - g.min_y) <= 81;
-    if (at_min && !g.independent) return Hit::Minimize;
+    if (g.independent && g.buttons.size() == 3) {
+        // LSM's own traffic lights, where macOS has them (see GuestWindow::buttons).
+        static constexpr Hit kinds[3] = {Hit::Close, Hit::Minimize, Hit::Zoom};
+        for (int i = 0; i < 3; ++i) {
+            const auto& b = g.buttons[i];
+            if (x >= b.x - 2 && x < b.x + b.w + 2 && y >= b.y - 2 && y < b.y + b.h + 2)
+                return b.enabled ? kinds[i] : Hit::Chrome;
+        }
+        const auto& a = g.buttons[0];
+        const auto& z = g.buttons[2];
+        if (x >= a.x - 12 && x < z.x + z.w + 12 && y >= a.y - 8 && y < z.y + z.h + 8) return Hit::Chrome;
+    } else if ((x - g.min_x) * (x - g.min_x) + (y - g.min_y) * (y - g.min_y) <= 81) {
+        return Hit::Minimize;
+    }
     const double scale = g.independent ? 1.0 : scale_.load();
     if (x < 0 || y < 0 || y >= 52 * scale) return Hit::Content;
-    if (x < 80 * scale) {
-        // The traffic lights. Independent frames are told apart by the colour under the pointer
-        // (Tahoe moved the buttons), so yellow and green act on the Linux window.
-        if (g.independent) {
-            if (Hit b = traffic_light(wid, g, x, y); b != Hit::Content) return b;
-            if (at_min) return Hit::Minimize;
-        }
-        return Hit::Chrome;
-    }
+    if (x < 80 * scale) return Hit::Chrome;   // keep the traffic lights clickable
     std::lock_guard<std::mutex> lk(frame_mu_);
     auto it = frames_.find(wid);
     if (it == frames_.end()) return Hit::Chrome;

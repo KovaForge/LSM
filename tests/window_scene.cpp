@@ -69,4 +69,14 @@ int main() {
           "A notification must be masked without creating a Linux window");
     check(blocks_click(notification, safari, 1550, 130) && !blocks_click(notification, safari, 1499, 130),
           "Clicks must not land on a hidden system notification");
+
+    const auto lights = parse_buttons("9,9,14,16,1/29,9,14,16,1/49,9,14,16,0");
+    check(lights.size() == 3 && lights[0].x == 9 && lights[1].x == 29 && lights[2].h == 16 &&
+          lights[0].enabled && !lights[2].enabled, "Three traffic lights parse, with a disabled zoom button");
+    check(parse_buttons("").empty() && parse_buttons("9,9,14,16,1/29,9,14,16,1").empty() &&
+          parse_buttons("9,9,14,16,1/29,9,14,16,1/49,9,14,16,1/69,9,14,16,1").empty(),
+          "Anything but three buttons gives none");
+    check(parse_buttons("9,9,0,16,1/29,9,14,16,1/49,9,14,16,1").empty() &&
+          parse_buttons("9,9,14,16,2/29,9,14,16,1/49,9,14,16,1").empty() &&
+          parse_buttons("a,9,14,16,1/29,9,14,16,1/49,9,14,16,1").empty(), "Malformed buttons give none");
 }

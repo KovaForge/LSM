@@ -8,6 +8,7 @@
 #include <map>
 #include <mutex>
 #include <set>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -31,12 +32,37 @@ struct GuestWindow {
     std::string title;
     bool system_overlay = false;    // Track for occlusion, never show as a Linux window.
     bool embedded = false;          // Already displayed at the correct position inside its parent.
+    // Independent capture: close, minimize, zoom, relative to the window (points). macOS draws a
+    // sharing badge over them while the window is captured, so LSM draws its own there.
+    struct Button { int x = 0, y = 0, w = 0, h = 0; bool enabled = false; };
+    std::vector<Button> buttons;    // empty, or exactly three
     bool presented() const { return !system_overlay && !embedded; }
     bool normal() const { return kind == WindowKind::Window && layer == 0 && parent == 0 && !system_overlay; }
     bool is_modal_panel() const { return layer == 8; } // kCGModalPanelWindowLevel, e.g. Open dialogs
     bool is_toplevel() const { return layer == 0 || is_modal_panel(); }
     bool is_setup_assistant() const { return bundle == "com.apple.SetupAssistant" || owner == "Setup Assistant"; }
 };
+
+// LSMCapture's button field: "x,y,w,h,enabled/..." for close, minimize and zoom. Anything
+// else (an older helper, a window without them) gives none.
+inline std::vector<GuestWindow::Button> parse_buttons(const std::string& field) {
+    std::vector<GuestWindow::Button> out;
+    std::stringstream ss(field);
+    for (std::string item; std::getline(ss, item, '/');) {
+        GuestWindow::Button b;
+        char c1 = 0, c2 = 0, c3 = 0, c4 = 0;
+        int on = -1;
+        std::stringstream is(item);
+        if (!(is >> b.x >> c1 >> b.y >> c2 >> b.w >> c3 >> b.h >> c4 >> on) || c1 != ',' || c2 != ',' ||
+            c3 != ',' || c4 != ',' || (on != 0 && on != 1) || b.w <= 0 || b.h <= 0 || b.w > 64 || b.h > 64 ||
+            b.x < 0 || b.y < 0)
+            return {};
+        b.enabled = on == 1;
+        out.push_back(b);
+    }
+    if (out.size() != 3) out.clear();
+    return out;
+}
 
 // Where windows end up. Called from the streamer's threads; implementations must be thread-safe.
 class Presenter {
@@ -54,7 +80,7 @@ public:
 
 class Streamer {
 public:
-    enum class Hit { Content, Chrome, Drag, Minimize, Zoom };
+    enum class Hit { Content, Chrome, Drag, Close, Minimize, Zoom };
 
     Streamer(Presenter& out, std::string vm, int ssh_port, CaptureMode mode = CaptureMode::DesktopCrop);
     ~Streamer();
@@ -137,7 +163,6 @@ private:
     bool raise_if_covered(const Win& g, int x, int y);
     void fill_screen(const Win& g);
     bool lookup(uint32_t wid, Win& out) const;
-    Hit traffic_light(uint32_t wid, const Win& g, int x, int y);
     bool system_overlay_at(const Win& window, int x, int y) const;
     void queue(const std::string& ev);
     void queue_abs(int gx, int gy);

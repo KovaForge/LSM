@@ -404,8 +404,42 @@ void SdlPresenter::redraw(HostWin& hw) {
                                    float(rect.w * sx), float(rect.h * sy)};
             SDL_RenderTexture(hw.ren, layer->tex, nullptr, &bounds);
         }
+        draw_traffic_lights(hw, dst);
     }
     SDL_RenderPresent(hw.ren);
+}
+
+// macOS replaces a captured window's traffic lights with a sharing badge. Paint the title bar
+// over the badge and draw the buttons where macOS has them; hit_test gives them their Linux
+// actions (close in macOS, minimize and maximize here).
+void SdlPresenter::draw_traffic_lights(HostWin& hw, const SDL_FRect& dst) {
+    const auto& b = hw.g.buttons;
+    if (b.size() != 3 || !hw.g.normal() || hw.g.w <= 0 || hw.g.h <= 0) return;
+    const float sx = dst.w / hw.g.w, sy = dst.h / hw.g.h;
+    auto fill_round = [&](float x, float y, float w, float h, float r) {
+        // Rows of a rounded rectangle (a circle when w == h == 2r), in render pixels.
+        const int y0 = int(std::floor(y)), y1 = int(std::ceil(y + h));
+        for (int py = y0; py < y1; ++py) {
+            const float cy = py + 0.5f;
+            const float dy = std::max({0.0f, y + r - cy, cy - (y + h - r)});
+            if (dy > r) continue;
+            const float inset = r - std::sqrt(std::max(0.0f, r * r - dy * dy));
+            SDL_RenderLine(hw.ren, x + inset, float(py), x + w - inset - 1, float(py));
+        }
+    };
+    const float cy = (b[0].y + b[0].h / 2.0f), half = 11;
+    const float x0 = b[0].x - 10, x1 = b[2].x + b[2].w + 10;
+    SDL_SetRenderDrawColor(hw.ren, hw.chrome_bg[2], hw.chrome_bg[1], hw.chrome_bg[0], 255);
+    fill_round(dst.x + x0 * sx, dst.y + (cy - half) * sy, (x1 - x0) * sx, 2 * half * sy, half * sy);
+    const bool active = SDL_GetWindowFlags(hw.win) & SDL_WINDOW_INPUT_FOCUS;
+    static constexpr uint8_t kColour[3][3] = {{255, 95, 87}, {254, 188, 46}, {40, 200, 64}};
+    for (int i = 0; i < 3; ++i) {
+        const float d = std::min(b[i].w, b[i].h) * 0.88f, r = d / 2;
+        const float bx = b[i].x + b[i].w / 2.0f, by = b[i].y + b[i].h / 2.0f;
+        if (active && b[i].enabled) SDL_SetRenderDrawColor(hw.ren, kColour[i][0], kColour[i][1], kColour[i][2], 255);
+        else SDL_SetRenderDrawColor(hw.ren, 208, 208, 208, 255);
+        fill_round(dst.x + (bx - r) * sx, dst.y + (by - r) * sy, d * sx, d * sy, r * sx);
+    }
 }
 
 void SdlPresenter::do_present(uint32_t wid, int w, int h, std::vector<uint8_t>&& px) {
@@ -435,6 +469,15 @@ void SdlPresenter::do_present(uint32_t wid, int w, int h, std::vector<uint8_t>&&
         // A frame that fits the window gives its pixels per point (1, or 2 on a HiDPI runtime).
         const double d = double(w) / hw.g.w;
         if (d >= 0.98 && std::abs(d - std::round(d)) < 0.02) hw.density = std::round(d);
+        // The title bar's colour just right of the traffic lights, to paint over macOS's badge.
+        if (hw.g.buttons.size() == 3 && hw.g.h > 0 && std::abs(double(h) / hw.g.h - d) < 0.05) {
+            const auto& z = hw.g.buttons[2];
+            const int px_x = int((z.x + z.w + 14) * d), px_y = int((z.y + z.h / 2.0) * d);
+            if (px_x >= 0 && px_x < w && px_y >= 0 && px_y < h) {
+                const uint8_t* q = &px[(size_t(px_y) * w + px_x) * 4];
+                if (q[3] > 200) std::copy(q, q + 3, hw.chrome_bg);
+            }
+        }
     }
     hw.frame_w = hw.g.w;
     hw.frame_h = hw.g.h;
@@ -861,6 +904,10 @@ void SdlPresenter::handle(const SDL_Event& e) {
                     if (auto it = wins_.find(wid); it != wins_.end()) SDL_MinimizeWindow(it->second.win);
                     break;
                 }
+                if (hit == Streamer::Hit::Close) {
+                    streamer_->close_window(wid);
+                    break;
+                }
                 if (hit == Streamer::Hit::Zoom) {
                     // Green maximizes the Linux window, as the desktop's own button would; macOS
                     // follows the new size. In macOS it would go full screen in a Space nobody sees.
@@ -923,10 +970,12 @@ void SdlPresenter::handle(const SDL_Event& e) {
         }
         case SDL_EVENT_WINDOW_FOCUS_GAINED: {
             uint32_t wid = wid_of(e.window.windowID);
+            if (auto it = wins_.find(wid); it != wins_.end() && it->second.shown) redraw(it->second);   // traffic lights
             if (wid) streamer_->focus(modal_target(wid));
             break;
         }
         case SDL_EVENT_WINDOW_FOCUS_LOST: {
+            if (auto it = wins_.find(wid_of(e.window.windowID)); it != wins_.end() && it->second.shown) redraw(it->second);
             if (chrome_press_ && chrome_press_->wid == wid_of(e.window.windowID)) chrome_press_.reset();
             streamer_->release_input();
             if (streamer_->mode() == CaptureMode::Independent) focus_lost_ = true;

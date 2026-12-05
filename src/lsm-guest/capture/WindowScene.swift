@@ -16,6 +16,9 @@ struct WindowNode {
     let kind: WindowKind
     var parent: CGWindowID
     let modal: Bool
+    // Close, minimize and zoom buttons, relative to the window. While a window is captured,
+    // Tahoe draws a sharing badge over them, so Linux draws its own in their place.
+    var buttons: [(rect: CGRect, enabled: Bool)] = []
 
     var id: CGWindowID { source.windowID }
 
@@ -25,7 +28,11 @@ struct WindowNode {
                       String(Int(bounds.minX.rounded())), String(Int(bounds.minY.rounded())),
                       String(Int(bounds.width.rounded())), String(Int(bounds.height.rounded())),
                       Self.clean(app?.applicationName), Self.clean(app?.bundleIdentifier), "0",
-                      String(parent), kind.rawValue, modal ? "1" : "0", Self.clean(source.title)]
+                      String(parent), kind.rawValue, modal ? "1" : "0", Self.clean(source.title),
+                      buttons.map { b in
+                          [b.rect.minX, b.rect.minY, b.rect.width, b.rect.height]
+                              .map { String(Int($0.rounded())) }.joined(separator: ",") + (b.enabled ? ",1" : ",0")
+                      }.joined(separator: "/")]
         return fields.joined(separator: "|")
     }
 
@@ -248,8 +255,9 @@ final class WindowScene {
                 }
                 continue
             }
-            next[wid] = WindowNode(source: w, pid: pid, bounds: w.frame, kind: kind, parent: parent,
-                                   modal: modal)
+            var node = WindowNode(source: w, pid: pid, bounds: w.frame, kind: kind, parent: parent, modal: modal)
+            if kind == .document, let ax = ax?.element { node.buttons = titleButtons(ax, in: w.frame) }
+            next[wid] = node
         }
 
         // A foreground app has one active native menu stack. Some AppKit
@@ -286,6 +294,23 @@ final class WindowScene {
         nodes = next
         order = ids.filter { next[$0] != nil }
         order += next.keys.filter { !order.contains($0) }.sorted()
+    }
+
+    private func titleButtons(_ window: AXUIElement, in frame: CGRect) -> [(rect: CGRect, enabled: Bool)] {
+        var out: [(rect: CGRect, enabled: Bool)] = []
+        for name in [kAXCloseButtonAttribute, kAXMinimizeButtonAttribute, kAXZoomButtonAttribute] {
+            guard let button = element(attribute(window, name)),
+                  let p = attribute(button, kAXPositionAttribute), CFGetTypeID(p) == AXValueGetTypeID(),
+                  let z = attribute(button, kAXSizeAttribute), CFGetTypeID(z) == AXValueGetTypeID() else { return [] }
+            var origin = CGPoint.zero, size = CGSize.zero
+            guard AXValueGetValue(unsafeDowncast(p, to: AXValue.self), .cgPoint, &origin),
+                  AXValueGetValue(unsafeDowncast(z, to: AXValue.self), .cgSize, &size),
+                  size.width > 0, size.height > 0 else { return [] }
+            let rect = CGRect(x: origin.x - frame.minX, y: origin.y - frame.minY, width: size.width, height: size.height)
+            guard frame.width > rect.maxX, frame.height > rect.maxY, rect.minX >= 0, rect.minY >= 0 else { return [] }
+            out.append((rect, attribute(button, kAXEnabledAttribute) as? Bool ?? true))
+        }
+        return out
     }
 
     func focus(_ wid: CGWindowID) -> Bool {
