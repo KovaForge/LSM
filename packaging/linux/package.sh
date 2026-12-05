@@ -28,6 +28,8 @@ fetch "https://github.com/AppImage/type2-runtime/releases/download/$runtime_rele
 export LSM_PKG_VERSION=${version%%-*} LSM_PKG_PRERELEASE=
 if [[ $version == *-* ]]; then LSM_PKG_PRERELEASE=${version#*-}; fi
 # Name the files after the SemVer version: GitHub rewrites the "~" that dpkg and rpm use.
+# The .deb and .rpm install to /usr, so their menu entry uses the full path.
+sed -i 's|^Exec=.*|Exec=/usr/bin/lsm-launcher %F|' "$stage/share/applications/io.github.janoschbl.LSM.desktop"
 for target in "deb:lsm_${version}_amd64.deb" "rpm:lsm-$version.x86_64.rpm"; do
     (cd -- "$stage" && "$tools/nfpm" package --config "$here/nfpm.yaml" \
         --packager "${target%%:*}" --target "$out/${target#*:}")
