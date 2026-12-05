@@ -1,11 +1,12 @@
 # Linux packaging
 
 `build.sh` builds the LSM client once, in a Debian 12 container, with SDL3 linked in statically.
-`package.sh` turns that build into four files with the same binary:
+`package.sh` turns that build into five files with the same binary:
 
 | File | Built with |
 | --- | --- |
 | `LSM-linux-x86_64.tar.gz` | `tar`, relocatable, with `runtime-deps.sh` |
+| `LSM-Installer-<version>-x86_64.run` | `installer.sh` with the archive appended: installs for one user, then opens the LSM app |
 | `lsm_<version>_amd64.deb` | [nfpm](https://nfpm.goreleaser.com/) from `nfpm.yaml` |
 | `lsm-<version>.x86_64.rpm` | nfpm from `nfpm.yaml` |
 | `LSM-<version>-x86_64.AppImage` | `mksquashfs` and the static [type2 runtime](https://github.com/AppImage/type2-runtime) |

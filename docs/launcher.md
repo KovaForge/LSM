@@ -3,13 +3,13 @@
 `lsm-launcher` (**LSM** in your app menu) shows every Mac app in the runtime, opens them, installs new ones, and turns any of them into a normal program on your desktop.
 
 ```sh
-lsm-launcher                 # or LSM from the app menu, or the AppImage with no arguments
+lsm-launcher                 # or LSM from the app menu, or the AppImage or installer-installed copy with no arguments
 lsm-launcher ~/Downloads/App.dmg
 ```
 
 ## Before macOS is set up
 
-Until macOS is set up, the app shows a setup guide instead of your apps. It checks this PC, lets you pick the folder for macOS, takes Apple's license, and then shows the download and each step. You can close the window while it runs. See [Set up macOS](setup.md#from-the-lsm-app).
+Until macOS is set up, the app shows a setup guide instead of your apps. It checks this PC and fixes what it can (KVM access, installing Reims), lets you pick the folder for macOS, takes Apple's license, and then shows the download and each step. You can close the window while it runs. See [Set up macOS](setup.md#from-the-lsm-app).
 
 ## What it does
 

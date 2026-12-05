@@ -58,6 +58,9 @@ cmake -S "$root" -B "$work/lsm-build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
 cmake --build "$work/lsm-build"
 ctest --test-dir "$work/lsm-build" --output-on-failure
 cmake --install "$work/lsm-build" --prefix "$stage" --strip
+# cmake wrote the staging directory into the menu entry. The archive runs from any directory, so
+# its entry finds lsm-launcher through PATH; package.sh points the .deb and .rpm entry at /usr/bin.
+sed -i 's|^Exec=.*|Exec=lsm-launcher %F|' "$stage/share/applications/io.github.janoschbl.LSM.desktop"
 install -Dm644 "$sdl/LICENSE.txt" "$stage/share/licenses/lsm/SDL-LICENSE.txt"
 install -m 644 "$root/packaging/linux/INSTALL.md" "$stage/INSTALL.md"
 install -m 644 "$root/packaging/linux/runtime-deps.sh" "$stage/runtime-deps.sh"

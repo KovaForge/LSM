@@ -43,6 +43,8 @@ std::string running_qmp_socket(const std::string& vm, const char* channel);
 std::string guest_key();      // the runtime's SSH key (made by setup)
 // The folder holding lsm-guest/ (the scripts that run inside macOS).
 std::string guest_scripts_dir();
+// lsm-prepare.sh, which installs Reims. Empty when it isn't next to LSM.
+std::string prepare_script();
 // The running binary's folder (/proc/self/exe's parent).
 std::string self_dir();
 

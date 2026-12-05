@@ -115,6 +115,27 @@ check_lsm "$root/bin/lsm" "$root/share/lsm/lsm-guest"
 check_launcher "$root/bin/lsm-launcher"
 check_integration "$root/bin/lsm"
 
+echo '== installer (.run)'
+installer=$(expect_one 'LSM-Installer-*-x86_64.run' installer)
+install -m 755 "$installer" "$scratch/installer.run"
+ihome="$scratch/installer-home"
+mkdir -p "$ihome"
+ienv=(env -u LSM_ROOT -u WSM_ROOT HOME="$ihome" XDG_DATA_HOME="$ihome/.local/share" REIMS_CTL="$scratch/test-reims-ctl")
+"${ienv[@]}" "$scratch/installer.run" --no-launch < /dev/null
+[[ $("$ihome/.local/bin/lsm" --version) == "lsm $version" ]]
+[[ $("$ihome/.local/bin/lsm-launcher" --version) == "lsm-launcher $version" ]]
+grep -Fxq "Exec=\"$ihome/.local/share/lsm-app/bin/lsm-launcher\" %F" "$ihome/.local/share/applications/io.github.janoschbl.LSM.desktop"
+# lsm prepare finds its script, and stops at once when Reims is already there.
+"${ienv[@]}" "$ihome/.local/bin/lsm" prepare | grep -F 'already installed'
+# Without Reims, a kernel older than 7.2 stops it before anything is installed.
+if [[ $(uname -r | cut -d. -f1) -lt 7 ]]; then
+    if "${ienv[@]}" REIMS_CTL=/nonexistent PATH=/usr/bin:/bin "$ihome/.local/bin/lsm" prepare; then echo 'prepare ran on an old kernel' >&2; exit 1; fi
+    grep -Fq 'state=failed' "$ihome/.local/share/lsm/prepare-status"
+fi
+"${ienv[@]}" "$scratch/installer.run" --uninstall
+[[ ! -e $ihome/.local/bin/lsm && ! -e $ihome/.local/share/lsm-app ]]
+rm -rf "$ihome"
+
 echo '== AppImage (extracted, containers have no FUSE)'
 # Downloads lose the executable bit (artifacts and release assets alike), as for users.
 install -m 755 "$appimage" "$scratch/lsm.AppImage"

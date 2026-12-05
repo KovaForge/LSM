@@ -31,6 +31,7 @@ Each smoke job runs `packaging/linux/smoke.sh` in a clean container:
 - The `.tar.gz` unpacks into a path with spaces, its `runtime-deps.sh` installs the client
   libraries, and `ldd` finds every library.
 - The AppImage extracts and runs.
+- The `.run` installer installs into a scratch home, `lsm prepare` finds its script and stops on an old kernel, and `--uninstall` removes it.
 - The `.deb` (Ubuntu, Debian) or `.rpm` (Fedora) installs with the package manager and passes
   `dpkg --verify` or `rpm -V`. Removing it leaves no files behind.
 - For each form, `lsm --version` matches the release, `lsm doctor` finds its guest scripts and a

@@ -28,6 +28,8 @@ fetch "https://github.com/AppImage/type2-runtime/releases/download/$runtime_rele
 export LSM_PKG_VERSION=${version%%-*} LSM_PKG_PRERELEASE=
 if [[ $version == *-* ]]; then LSM_PKG_PRERELEASE=${version#*-}; fi
 # Name the files after the SemVer version: GitHub rewrites the "~" that dpkg and rpm use.
+# The .deb and .rpm install to /usr, so their menu entry uses the full path.
+sed -i 's|^Exec=.*|Exec=/usr/bin/lsm-launcher %F|' "$stage/share/applications/io.github.janoschbl.LSM.desktop"
 for target in "deb:lsm_${version}_amd64.deb" "rpm:lsm-$version.x86_64.rpm"; do
     (cd -- "$stage" && "$tools/nfpm" package --config "$here/nfpm.yaml" \
         --packager "${target%%:*}" --target "$out/${target#*:}")
@@ -57,3 +59,8 @@ image="$out/LSM-$version-x86_64.AppImage"
 mksquashfs "$appdir" "$tools/lsm.squashfs" -root-owned -noappend -no-xattrs -comp zstd -quiet
 cat "$tools/runtime" "$tools/lsm.squashfs" > "$image"
 chmod 755 "$image"
+
+# The installer for people who do not use a terminal: a shell script with the archive appended.
+installer="$out/LSM-Installer-$version-x86_64.run"
+cat "$here/installer.sh" "$out/LSM-linux-x86_64.tar.gz" > "$installer"
+chmod 755 "$installer"

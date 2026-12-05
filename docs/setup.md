@@ -26,7 +26,7 @@ The folder only counts before macOS exists. After that, setup uses wherever macO
 
 Open **LSM** from your app menu. Until macOS is set up, it shows a setup guide instead of your apps:
 
-1. It checks this PC: KVM, Reims, LSM's macOS scripts, memory, processor and OpenSSH.
+1. It checks this PC: KVM, the Linux kernel (7.2 or newer), Reims, LSM's macOS scripts, memory, processor and OpenSSH. Red items have a button: **Fix it** adds you to the `kvm` group, and **Install** builds Reims (`lsm prepare`, 20 to 60 minutes, asks for your password in a window). See [Install](install.md#3-follow-the-lsm-app).
 2. You pick the folder for macOS and accept Apple's license. The guide shows the free space on both drives. macOS's disk grows to about 60 GB, and the download is about 19.7 GB.
 3. It runs `lsm setup` in the background and shows each step, the download's size, speed and time left, and the log.
 

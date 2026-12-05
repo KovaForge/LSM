@@ -39,6 +39,9 @@ contents:
   - src: ./share/metainfo/io.github.janoschbl.LSM.metainfo.xml
     dst: /usr/share/metainfo/io.github.janoschbl.LSM.metainfo.xml
     file_info: {mode: 0644}
+  - src: ./share/lsm/lsm-prepare.sh
+    dst: /usr/share/lsm/lsm-prepare.sh
+    file_info: {mode: 0755}
   - src: ./share/lsm/lsm-guest
     dst: /usr/share/lsm/lsm-guest
     type: tree

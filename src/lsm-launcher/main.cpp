@@ -1212,7 +1212,56 @@ void activate(GtkApplication* app, gpointer) {
 
 } // namespace
 
+// `lsm-launcher --askpass <prompt>`: sudo's SUDO_ASKPASS helper. Asks for the password in a
+// window and prints it on stdout; exit 1 when cancelled. Used while Reims installs without a terminal.
+int askpass(const std::string& prompt) {
+    gtk_init();
+    struct Ask { GMainLoop* loop; GtkWidget* entry; bool ok = false; std::string pw; } a{g_main_loop_new(nullptr, FALSE), nullptr, false, {}};
+    GtkWidget* win = gtk_window_new();
+    gtk_window_set_title(GTK_WINDOW(win), "LSM needs your password");
+    gtk_window_set_modal(GTK_WINDOW(win), TRUE);
+    gtk_window_set_resizable(GTK_WINDOW(win), FALSE);
+    GtkWidget* box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    for (auto set : {gtk_widget_set_margin_top, gtk_widget_set_margin_bottom, gtk_widget_set_margin_start, gtk_widget_set_margin_end})
+        set(box, 18);
+    GtkWidget* l = gtk_label_new((prompt.empty() ? std::string("Password:") : prompt).c_str());
+    gtk_label_set_wrap(GTK_LABEL(l), TRUE);
+    gtk_label_set_xalign(GTK_LABEL(l), 0);
+    gtk_label_set_max_width_chars(GTK_LABEL(l), 44);
+    a.entry = gtk_password_entry_new();
+    gtk_password_entry_set_show_peek_icon(GTK_PASSWORD_ENTRY(a.entry), TRUE);
+    gtk_widget_set_size_request(a.entry, 320, -1);
+    GtkWidget* row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_set_halign(row, GTK_ALIGN_END);
+    GtkWidget* cancel = gtk_button_new_with_label("Cancel");
+    GtkWidget* okb = gtk_button_new_with_label("Continue");
+    gtk_widget_add_css_class(okb, "suggested-action");
+    gtk_box_append(GTK_BOX(row), cancel);
+    gtk_box_append(GTK_BOX(row), okb);
+    gtk_box_append(GTK_BOX(box), l);
+    gtk_box_append(GTK_BOX(box), a.entry);
+    gtk_box_append(GTK_BOX(box), row);
+    gtk_window_set_child(GTK_WINDOW(win), box);
+    auto accept = +[](GtkWidget*, gpointer p) {
+        auto* a = static_cast<Ask*>(p);
+        a->pw = gtk_editable_get_text(GTK_EDITABLE(a->entry));
+        a->ok = true;
+        g_main_loop_quit(a->loop);
+    };
+    g_signal_connect(okb, "clicked", G_CALLBACK(accept), &a);
+    g_signal_connect(a.entry, "activate", G_CALLBACK(accept), &a);
+    g_signal_connect_swapped(cancel, "clicked", G_CALLBACK(g_main_loop_quit), a.loop);
+    g_signal_connect_swapped(win, "close-request", G_CALLBACK(g_main_loop_quit), a.loop);
+    gtk_window_present(GTK_WINDOW(win));
+    g_main_loop_run(a.loop);
+    if (!a.ok) return 1;
+    std::fwrite(a.pw.data(), 1, a.pw.size(), stdout);
+    std::fputc('\n', stdout);
+    return 0;
+}
+
 int main(int argc, char** argv) {
+    if (argc >= 2 && std::string(argv[1]) == "--askpass") return askpass(argc > 2 ? argv[2] : "");
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--version") { g_print("lsm-launcher %s\n", LSM_VERSION); return 0; }

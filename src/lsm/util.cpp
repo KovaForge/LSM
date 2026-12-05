@@ -256,6 +256,15 @@ std::string guest_scripts_dir() {
     return LSM_SOURCE_DIR "/src/lsm-guest";
 }
 
+std::string prepare_script() {
+    // Installed: <prefix>/share/lsm/lsm-prepare.sh, else the source tree.
+    if (std::string d = self_dir(); !d.empty())
+        for (auto c : {fs::path(d) / "../share/lsm/lsm-prepare.sh", fs::path(d) / "lsm-prepare.sh"})
+            if (fs::exists(c)) return fs::weakly_canonical(c).string();
+    const std::string src = LSM_SOURCE_DIR "/src/lsm/lsm-prepare.sh";
+    return fs::exists(src) ? src : std::string();
+}
+
 namespace {
 // Live children (each leads its own process group), for the signal handler below. Fixed slots,
 // so the handler only reads atomics.

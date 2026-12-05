@@ -556,6 +556,7 @@ void usage() {
     std::cout <<
         "lsm " LSM_VERSION " — Linux Subsystem for macOS: macOS apps as Linux desktop windows (alpha preview)\n\n"
         "  lsm doctor                     check this host and the runtime\n"
+        "  lsm prepare                    install Reims, which runs macOS (20-60 min, asks for your password)\n"
         "  lsm setup --accept-license     download macOS from Apple and set it up (unattended, ~1-2 h)\n"
         "  lsm setup --repair             only redo the account/SSH/auto-login step\n"
         "  lsm setup ... --vm-dir <dir>   put macOS in <dir> (before it is set up)\n"
@@ -594,6 +595,13 @@ int main(int argc, char** argv) {
     for (const char* bare : {"doctor", "status", "pause", "stop", "integration", "disconnect"})
         if (cmd == bare && !rest.empty()) { usage(); return 2; }
     if (cmd == "doctor") return cmd_doctor();
+    if (cmd == "prepare" && rest.empty()) {
+        const std::string script = prepare_script();
+        if (script.empty()) { std::cerr << "lsm-prepare.sh is missing. Reinstall LSM.\n"; return 1; }
+        execl("/bin/bash", "bash", script.c_str(), static_cast<char*>(nullptr));
+        std::perror("bash");
+        return 1;
+    }
     if (cmd == "setup") {
         bool accept = false, repair = false;
         std::string where;
