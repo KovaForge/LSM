@@ -71,20 +71,19 @@ final class Connection: @unchecked Sendable {
     }
 }
 
-struct Frame: Sendable {
-    let width: Int
-    let height: Int
-    let compressed: Bool
-    let bytes: Data
-}
-
-// Drop obsolete frames under backpressure. Keep one frame per stream and send
-// changed scene metadata ahead of its frames. Only the writer touches the socket.
+// Drop obsolete frames under backpressure. Keep the newest capture per stream, and send changed
+// scene metadata ahead of its frames. Only the writer touches the socket, and it encodes a
+// capture only when it is about to send it, against what the host already has.
 final class VideoMailbox: @unchecked Sendable {
     private let condition = NSCondition()
+    private let partial: Bool
     private var allowed: [UInt32: UUID] = [:]
-    private var frames: [UInt32: Frame] = [:]
+    private var frames: [UInt32: Capture] = [:]
     private var order: [UInt32] = []
+    private var sent: [UInt32: Data] = [:]       // the pixels the host has, per window
+    private var lastFull: [UInt32: Date] = [:]
+
+    init(partial: Bool) { self.partial = partial }
     private var scene: String?
     private var clipboard: String?
     private var notice: String?
@@ -95,16 +94,20 @@ final class VideoMailbox: @unchecked Sendable {
         scene = line
         frames = frames.filter { next[$0.key] == allowed[$0.key] && next[$0.key] != nil }
         order.removeAll { frames[$0] == nil }
+        // A new stream for a window starts with a full frame.
+        for (id, token) in next where allowed[id] != token { sent[id] = nil }
+        sent = sent.filter { next[$0.key] != nil }
+        lastFull = lastFull.filter { next[$0.key] != nil }
         allowed = next
         condition.signal()
         condition.unlock()
     }
 
-    func push(_ frame: Frame, id: UInt32, token: UUID) {
+    func push(_ capture: Capture, id: UInt32, token: UUID) {
         condition.lock()
         if !ended, allowed[id] == token {
             if frames[id] == nil { order.append(id) }
-            frames[id] = frame
+            frames[id] = capture
             condition.signal()
         }
         condition.unlock()
@@ -153,15 +156,26 @@ final class VideoMailbox: @unchecked Sendable {
             clipboard = nil
             notice = nil
             let nextID = order.isEmpty ? nil : order.removeFirst()
-            let frame = nextID.flatMap { frames.removeValue(forKey: $0) }
+            let capture = nextID.flatMap { frames.removeValue(forKey: $0) }
+            var previous = nextID.flatMap { sent[$0] }
+            let full = nextID.flatMap { lastFull[$0] } ?? .distantPast
             condition.unlock()
             if let nextNotice, !peer.send(nextNotice) { return }
             if done { return }
             if let nextScene, !peer.send(nextScene) { return }
             if let nextClip, !peer.send(nextClip) { return }
-            if let id = nextID, let frame {
-                guard peer.send("F \(id) \(frame.width) \(frame.height) \(frame.compressed ? 1 : 0) \(frame.bytes.count)"),
-                      peer.send(frame.bytes) else { return }
+            if let id = nextID, let capture {
+                // A whole frame every 10 s while the window changes, should the host ever have
+                // missed a region.
+                let regions = partial && Date().timeIntervalSince(full) < 10
+                let parts = FrameEncoder.encode(id, capture, sent: &previous, partial: regions)
+                condition.lock()
+                if allowed[id] != nil {
+                    sent[id] = previous
+                    if parts?.first?.first == UInt8(ascii: "F") { lastFull[id] = Date() }
+                }
+                condition.unlock()
+                for part in parts ?? [] where !peer.send(part) { return }
             } else if nextScene == nil, nextClip == nil, nextNotice == nil, !peer.send("K") { return }
         }
     }

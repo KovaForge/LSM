@@ -80,6 +80,9 @@ final class WindowScene {
     private var lastDocument: [pid_t: CGWindowID] = [:]
     private(set) var order: [CGWindowID] = []
     private(set) var nodes: [CGWindowID: WindowNode] = [:]
+    // The window that gets keyboard input: the front app's focused window, an overlay's
+    // document in its place. Linux checks keys and pointer moves against it without asking.
+    private(set) var keyFocus: CGWindowID = 0
     private var skipped = Set<CGWindowID>()
     private var focusedOnce = Set<CGWindowID>()
     private var frames: [CGWindowID: CGRect] = [:]
@@ -292,6 +295,8 @@ final class WindowScene {
         }
         focusedOnce.formIntersection(candidates.map(\.windowID))
         nodes = next
+        let front = frontPID.flatMap { focused[$0] } ?? 0
+        keyFocus = next[front]?.kind == .overlay ? next[front]?.parent ?? 0 : (next[front] != nil ? front : 0)
         order = ids.filter { next[$0] != nil }
         order += next.keys.filter { !order.contains($0) }.sorted()
     }
