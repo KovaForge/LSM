@@ -1,4 +1,5 @@
 #include "sdl_presenter.hpp"
+#include "traffic_lights.hpp"
 #include "util.hpp"
 
 #include <sys/socket.h>
@@ -396,6 +397,7 @@ void SdlPresenter::do_destroy(uint32_t wid) {
     }
     if (h.win) by_sdl_.erase(SDL_GetWindowID(h.win));
     if (h.tex) SDL_DestroyTexture(h.tex);
+    if (h.lights_tex) SDL_DestroyTexture(h.lights_tex);
     if (h.ren) SDL_DestroyRenderer(h.ren);
     if (h.win) SDL_DestroyWindow(h.win);
     if (pointer_win_ == wid) pointer_win_ = 0;
@@ -443,30 +445,19 @@ void SdlPresenter::draw_traffic_lights(HostWin& hw, const SDL_FRect& dst) {
     const auto& b = hw.g.buttons;
     if (b.size() != 3 || !hw.g.normal() || hw.g.w <= 0 || hw.g.h <= 0) return;
     const float sx = dst.w / hw.g.w, sy = dst.h / hw.g.h;
-    auto fill_round = [&](float x, float y, float w, float h, float r) {
-        // Rows of a rounded rectangle (a circle when w == h == 2r), in render pixels.
-        const int y0 = int(std::floor(y)), y1 = int(std::ceil(y + h));
-        for (int py = y0; py < y1; ++py) {
-            const float cy = py + 0.5f;
-            const float dy = std::max({0.0f, y + r - cy, cy - (y + h - r)});
-            if (dy > r) continue;
-            const float inset = r - std::sqrt(std::max(0.0f, r * r - dy * dy));
-            SDL_RenderLine(hw.ren, x + inset, float(py), x + w - inset - 1, float(py));
-        }
-    };
-    const float cy = (b[0].y + b[0].h / 2.0f), half = 11;
-    const float x0 = b[0].x - 10, x1 = b[2].x + b[2].w + 10;
-    SDL_SetRenderDrawColor(hw.ren, hw.chrome_bg[2], hw.chrome_bg[1], hw.chrome_bg[0], 255);
-    fill_round(dst.x + x0 * sx, dst.y + (cy - half) * sy, (x1 - x0) * sx, 2 * half * sy, half * sy);
     const bool active = SDL_GetWindowFlags(hw.win) & SDL_WINDOW_INPUT_FOCUS;
-    static constexpr uint8_t kColour[3][3] = {{255, 95, 87}, {254, 188, 46}, {40, 200, 64}};
-    for (int i = 0; i < 3; ++i) {
-        const float d = std::min(b[i].w, b[i].h) * 0.88f, r = d / 2;
-        const float bx = b[i].x + b[i].w / 2.0f, by = b[i].y + b[i].h / 2.0f;
-        if (active && b[i].enabled) SDL_SetRenderDrawColor(hw.ren, kColour[i][0], kColour[i][1], kColour[i][2], 255);
-        else SDL_SetRenderDrawColor(hw.ren, 208, 208, 208, 255);
-        fill_round(dst.x + (bx - r) * sx, dst.y + (by - r) * sy, d * sx, d * sy, r * sx);
+    const LightsImage img = render_lights(b, dst, sx, sy, hw.chrome_bg, active, hw.lights_hot);
+    if (img.W < 1 || img.H < 1) return;
+    if (!hw.lights_tex || hw.lights_w != img.W || hw.lights_h != img.H) {
+        if (hw.lights_tex) SDL_DestroyTexture(hw.lights_tex);
+        hw.lights_tex = SDL_CreateTexture(hw.ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, img.W, img.H);
+        if (!hw.lights_tex) return;
+        SDL_SetTextureBlendMode(hw.lights_tex, SDL_BLENDMODE_BLEND);
+        hw.lights_w = img.W; hw.lights_h = img.H;
     }
+    SDL_UpdateTexture(hw.lights_tex, nullptr, img.px.data(), img.W * 4);
+    const SDL_FRect at{float(img.ox), float(img.oy), float(img.W), float(img.H)};
+    SDL_RenderTexture(hw.ren, hw.lights_tex, nullptr, &at);
 }
 
 void SdlPresenter::do_present_rects(uint32_t wid, int w, int h, const std::vector<PixelRect>& rects,
@@ -900,11 +891,32 @@ void SdlPresenter::dismiss_outside(uint32_t wid) {
     }
 }
 
+// The pointer over the traffic lights' pill shows their glyphs; leaving it hides them again.
+void SdlPresenter::set_lights_hot(uint32_t wid, float x, float y) {
+    const auto it = wins_.find(wid);
+    if (it == wins_.end()) return;
+    HostWin& hw = it->second;
+    const auto& b = hw.g.buttons;
+    bool hot = false;
+    if (b.size() == 3 && hw.g.independent && hw.g.normal() && hw.g.w > 0 && hw.g.h > 0 && x >= 0) {
+        const SDL_FRect dst = viewport(hw);
+        if (dst.w > 0 && dst.h > 0) {
+            const float lx = (x - dst.x) * hw.g.w / dst.w, ly = (y - dst.y) * hw.g.h / dst.h;
+            const float cy = b[0].y + b[0].h / 2.0f;
+            hot = lx >= b[0].x - 10 && lx <= b[2].x + b[2].w + 10 && ly >= cy - 11 && ly <= cy + 11;
+        }
+    }
+    if (hot == hw.lights_hot) return;
+    hw.lights_hot = hot;
+    if (hw.shown) redraw(hw);
+}
+
 void SdlPresenter::handle(const SDL_Event& e) {
     if (!streamer_) return;
     switch (e.type) {
         case SDL_EVENT_MOUSE_MOTION: {
             uint32_t wid = wid_of(e.motion.windowID);
+            set_lights_hot(wid, e.motion.x, e.motion.y);
             if (chrome_press_) {
                 if (e.motion.state & SDL_BUTTON_LMASK) {
                     if (wid != chrome_press_->wid || !chrome_press_->near(e.motion.x, e.motion.y))
@@ -1016,6 +1028,9 @@ void SdlPresenter::handle(const SDL_Event& e) {
             if (tiling_ && e.type == SDL_EVENT_WINDOW_RESIZED) kick_sync();
             break;
         }
+        case SDL_EVENT_WINDOW_MOUSE_LEAVE:
+            set_lights_hot(wid_of(e.window.windowID), -1, -1);
+            break;
         case SDL_EVENT_WINDOW_FOCUS_GAINED: {
             uint32_t wid = wid_of(e.window.windowID);
             if (auto it = wins_.find(wid); it != wins_.end() && it->second.shown) redraw(it->second);   // traffic lights

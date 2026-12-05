@@ -14,6 +14,11 @@ namespace {
 constexpr char kHelper[] = R"("$HOME/Library/Application Support/LSM/LSMCapture.app")";
 constexpr char kSocket[] = R"("$HOME/Library/Caches/LSM/capture/socket")";
 
+std::string start_helper() {
+    return std::string("test -x ") + kHelper + R"(/Contents/MacOS/LSMCapture || { echo 'E run lsm capture-setup first'; exit 1; }; )" +
+           "/usr/bin/open -g " + kHelper;
+}
+
 std::mutex token_mu;
 std::string token;   // LSMCapture's vsock token, read over SSH once per helper start
 std::string read_token(int port) {
@@ -78,14 +83,29 @@ bool CaptureConnection::connect_vsock(int port, const std::string& hello,
 bool CaptureConnection::connect(int port, bool video, int version,
                                 const std::atomic<bool>& running, std::string& reply) {
     const std::string hello = video ? "VIDEO " + std::to_string(version) : "INPUT 1";
-    if (env("VSOCK") != "0" && connect_vsock(port, hello, running, reply)) return true;
+    const bool try_vsock = env("VSOCK") != "0";
+    if (try_vsock && connect_vsock(port, hello, running, reply)) return true;
     if (!running.load()) return false;
     auto command = ssh_argv(port);
-    std::string remote;
-    if (video) {
-        remote = std::string("test -x ") + kHelper + R"(/Contents/MacOS/LSMCapture || { echo 'E run lsm capture-setup first'; exit 1; }; )" +
-            "/usr/bin/open -g " + kHelper + R"( >/dev/null 2>&1 || exit 1; )";
+    bool started = false;
+    if (video && try_vsock) {
+        // On a cold start the first probe can run before the helper exists. Start it
+        // separately so opening the SSH relay doesn't lock video onto the fallback.
+        auto start = command;
+        start.push_back(start_helper() + " >/dev/null 2>&1");
+        started = run(start, nullptr, 5000) == 0;
+        if (started) {
+            const auto deadline = now_ms() + 500;
+            do {
+                if (!running.load()) return false;
+                if (connect_vsock(port, hello, running, reply)) return true;
+                sleep_ms(50);
+            } while (now_ms() < deadline);
+        }
     }
+    if (!running.load()) return false;
+    std::string remote;
+    if (video && !started) remote = start_helper() + R"( >/dev/null 2>&1 || exit 1; )";
     // Only try the legacy protocol when nc actually connected and the helper closed it.
     // An SSH failure or a missing socket during boot is not a version mismatch.
     command.push_back(remote + "/usr/bin/nc -U " + kSocket + (video ? " && printf 'L\\n'" : ""));
