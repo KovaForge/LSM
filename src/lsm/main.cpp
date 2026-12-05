@@ -54,6 +54,21 @@ bool ssh_ready(int timeout_ms = 15000) {
     return run(a, nullptr, timeout_ms) == 0;
 }
 
+// Shuts macOS down from inside, then lets reims-ctl clean up. The ACPI power button alone can
+// leave macOS waiting until reims-ctl powers it off after 90 s, and after such a hard stop the
+// next login waits 60 s on macOS's "reopen windows" warning.
+bool stop_runtime() {
+    std::string r;
+    QmpClient(vm_dir(kVm) + "/qmp.sock").execute("{\"execute\":\"cont\"}", r);   // a paused guest can't shut down
+    if (vm_running() && ssh_ready(5000)) {
+        auto a = ssh_argv(kSshPort);
+        a.push_back("sudo -n /sbin/shutdown -h now >/dev/null 2>&1");
+        run(a, nullptr, 10000);
+        for (int i = 0; i < 450 && vm_running(); ++i) sleep_ms(100);
+    }
+    return !vm_running() || reims("stop", {kVm}) == 0;
+}
+
 // LSM's QEMU options: frames pushed by QEMU's VNC server,
 // zero writes stored as nothing, two QMP sockets of LSM's own (input, frame capture), and no
 // window for macOS's own screen once it is set up.
@@ -98,9 +113,7 @@ bool ensure_running() {
         std::string want = wanted_resolution(host_area());
         if (!want.empty() && want != current_resolution() && env("KEEP_RESOLUTION").empty()) {
             log_line("lsm", "restarting macOS for this monitor (" + want + "); LSM_KEEP_RESOLUTION=1 skips this");
-            std::string r;
-            QmpClient(vm_dir(kVm) + "/qmp.sock").execute("{\"execute\":\"cont\"}", r);
-            reims("stop", {kVm});
+            stop_runtime();
         }
     }
     if (!vm_running()) {
@@ -464,6 +477,9 @@ int cmd_config(const std::vector<std::string>& rest) {
         {"inline-modals", {"on", "off"},
          "on (experimental): show attached modal dialogs inside their app's window in independent capture.\n"
          "    off: show those dialogs in separate windows. Takes effect at the next `lsm run`."},
+        {"preload-apps", {"3", "0", "1", "2", "4", "5", "6", "7", "8", "9"},
+         "how many of the Mac apps opened last to start hidden when the window session connects,\n"
+         "    so opening them takes a fraction of a second. 0 turns it off. Costs memory in macOS."},
         {"start-at-login", {"no", "yes"},
          "yes: start macOS when you log in, so Mac apps open in seconds. Apps set to open at login\n"
          "    (lsm app <bundle> login on) start macOS anyway."},
@@ -613,8 +629,7 @@ int main(int argc, char** argv) {
     if (cmd == "stop") {
         std::string r;
         request("quit", r);   // close the window session first
-        QmpClient(vm_dir(kVm) + "/qmp.sock").execute("{\"execute\":\"cont\"}", r);   // a paused guest can't hear the power button
-        return reims("stop", {kVm}) == 0 ? 0 : 1;
+        return stop_runtime() ? 0 : 1;
     }
     usage();
     return 1;

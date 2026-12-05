@@ -22,6 +22,24 @@ struct CaptureFrame {
     bool decode(const std::string& data, std::vector<uint8_t>& pixels) const;
 };
 
+// One changed region of a window ("R" frames, protocol 2): "<x> <y> <w> <h> <codec> <size>",
+// inside a frame of frame_w x frame_h pixels.
+struct CaptureRegion {
+    int x = 0, y = 0, w = 0, h = 0;
+    size_t size = 0;
+    bool compressed = false;
+
+    bool parse(const std::string& line, int frame_w, int frame_h);
+    bool decode(const std::string& data, uint8_t* out) const;   // w*h*4 bytes, rows of w*4
+};
+
+// "R <wid> <w> <h> <n>": n regions follow, at most 16 (0: nothing changed).
+struct RegionFrame {
+    uint32_t wid = 0;
+    int w = 0, h = 0, count = 0;
+    bool parse(const std::string& header);
+};
+
 class CaptureConnection {
 public:
     CaptureConnection() = default;
@@ -29,7 +47,8 @@ public:
     CaptureConnection(const CaptureConnection&) = delete;
     CaptureConnection& operator=(const CaptureConnection&) = delete;
 
-    bool connect(int port, bool video);
+    // version: the protocol to ask for in a video connection (1 or 2).
+    bool connect(int port, bool video, int version = 2);
     bool send(const std::string& line);
     bool line(std::string& out, const std::atomic<bool>& running, int timeout, size_t max_size);
     bool payload(std::string& out, size_t size, const std::atomic<bool>& running, int timeout);

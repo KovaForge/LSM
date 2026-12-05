@@ -32,6 +32,7 @@ public:
     void upsert(const GuestWindow& g, double scale) override;
     void destroy(uint32_t wid) override;
     void present(uint32_t wid, int w, int h, std::vector<uint8_t>&& px) override;
+    void present_rects(uint32_t wid, int w, int h, std::vector<PixelRect>&& rects, std::vector<uint8_t>&& px) override;
     void guest_clipboard(const std::string& text) override;
     void arranged(uint32_t wid, bool fits) override;
 
@@ -72,6 +73,7 @@ private:
         uint32_t wid = 0;
         int w = 0, h = 0;
         std::vector<uint8_t> px;
+        std::vector<PixelRect> rects;   // Present: empty for a whole frame, else px holds these regions
         std::string text;
     };
 
@@ -81,6 +83,7 @@ private:
     void attach_pending_children(uint32_t wid);
     void do_destroy(uint32_t wid);
     void do_present(uint32_t wid, int w, int h, std::vector<uint8_t>&& px);
+    void do_present_rects(uint32_t wid, int w, int h, const std::vector<PixelRect>& rects, const std::vector<uint8_t>& px);
     void dismiss_outside(uint32_t wid);
     static SDL_FRect viewport(const HostWin& hw);
     bool logical_point(uint32_t wid, double& x, double& y) const;

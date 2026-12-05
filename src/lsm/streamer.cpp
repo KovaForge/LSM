@@ -1,4 +1,5 @@
 #include "streamer.hpp"
+#include "library.hpp"
 #include "window_scene.hpp"
 #include "provision.hpp"
 #include "qmp.hpp"
@@ -274,6 +275,42 @@ void Streamer::set_guest_clipboard(const std::string& text) {
     }).detach();
 }
 
+// The apps opened last, newest first, one per line (at most 10).
+static std::string recent_apps_path() { return lsm_root() + "/recent-apps"; }
+
+static std::vector<std::string> recent_apps() {
+    std::vector<std::string> out;
+    std::istringstream in(read_file(recent_apps_path()));
+    for (std::string line; std::getline(in, line) && out.size() < 10;)
+        if (valid_bundle_id(line) && std::find(out.begin(), out.end(), line) == out.end()) out.push_back(line);
+    return out;
+}
+
+static void remember_app(const std::string& app) {
+    if (!valid_bundle_id(app)) return;
+    std::string list = app + "\n";
+    for (const auto& other : recent_apps())
+        if (other != app) list += other + "\n";
+    write_file(recent_apps_path(), list);
+}
+
+// Starts the apps opened last, hidden, so opening one later only has to show its window: about
+// 0.4 s instead of the 2 s macOS takes to start Calculator in this VM. `preload-apps` says how
+// many (3 unless set; 0 turns it off). Apps that already run are left alone.
+void Streamer::preload_apps() {
+    int count = 3;
+    if (const auto v = setting("preload-apps"); !v.empty()) count = std::clamp(std::atoi(v.c_str()), 0, 9);
+    auto apps = recent_apps();
+    if (apps.size() > size_t(count)) apps.resize(count);
+    if (apps.empty()) return;
+    std::string cmd;
+    for (const auto& id : apps)
+        cmd += "[ -n \"$(lsappinfo find bundleid=" + id + ")\" ] || open -g -j -b " + sh_quote(id) + " >/dev/null 2>&1; ";
+    std::string out;
+    quick(cmd + "true", &out, 30000);
+    log_line("stream", "preloaded in macOS: " + std::to_string(apps.size()) + " recent app(s)");
+}
+
 bool Streamer::launch_app(const std::string& app, std::string& err) {
     std::string cmd;
     if (app.find('/') != std::string::npos) cmd = "open " + sh_quote(app);
@@ -283,6 +320,7 @@ bool Streamer::launch_app(const std::string& app, std::string& err) {
     int rc = quick(cmd, &out, 30000);
     if (rc != 0) { err = out.empty() ? "exit " + std::to_string(rc) : out; return false; }
     last_input_ms_.store(now_ms());
+    remember_app(app);
     return true;
 }
 
@@ -319,7 +357,9 @@ std::string Streamer::debug_json() const {
     o << "{\"screen\":[" << screen_w_ << "," << screen_h_ << "],\"scale\":" << scale_.load()
       << ",\"capture\":" << json_string(mode_ == CaptureMode::Independent ? "independent" : "desktop-crop")
       << ",\"capture_status\":" << json_string(capture_status_)
-      << ",\"vnc\":" << (vnc_live_.load() ? "true" : "false") << ",\"windows\":[";
+      << ",\"vnc\":" << (vnc_live_.load() ? "true" : "false") << ",\"protocol\":" << protocol_.load()
+      << ",\"focus\":" << focus_.load() << ",\"input_asked\":" << asked_.load() << ",\"input_direct\":" << direct_.load()
+      << ",\"windows\":[";
     bool first = true;
     for (auto& [wid, g] : wins_) {
         if (!g.presented()) continue;
@@ -387,9 +427,13 @@ void Streamer::after_connect() {
             "var l=$.TISCreateInputSourceList($.NSDictionary.dictionaryWithObjectForKey($('" + id + "'),$('TISPropertyInputSourceID')),true);"
             "if(!l||l.isNil()||l.count==0)throw 'no layout';var s=l.objectAtIndex(0);"
             "$.TISEnableInputSource(s);$.TISSelectInputSource(s);'ok'";
-        int rc = quick("osascript -l JavaScript -e " + sh_quote(js), &out, 15000);
+        // Starting osascript costs about half a second: skip it when macOS already uses the layout.
+        int rc = quick("[ \"$(defaults read com.apple.HIToolbox AppleCurrentKeyboardLayoutInputSourceID 2>/dev/null)\" = " +
+                       sh_quote(id) + " ] || osascript -l JavaScript -e " + sh_quote(js), &out, 15000);
         log_line("stream", "macOS keyboard layout " + id + (rc == 0 ? "" : " not set: " + out));
-        if (mode_ == CaptureMode::Independent || !running()) return;
+        if (!running()) return;
+        if (mode_ == CaptureMode::Independent) preload_apps();
+        if (!running()) return;
         auto args = scp_argv(ssh_port_);
         args.push_back(guest_scripts_dir() + "/agent/lsm-trim.sh");
         args.push_back("wsm@127.0.0.1:Library/Caches/LSM/lsm-trim.sh");
@@ -398,7 +442,7 @@ void Streamer::after_connect() {
             if (run(args, nullptr, 60000) != 0) return;
             auto ssh = ssh_argv(port);
             ssh.emplace_back("zsh ~/Library/Caches/LSM/lsm-trim.sh");
-            run(ssh, nullptr, 120000);
+            run(ssh, nullptr, 120000, [](const std::string& line) { log_line("trim", line); });
         }).detach();
     });
 }
@@ -1150,7 +1194,7 @@ void Streamer::capture_loop() {
             }
             {
                 std::lock_guard<std::mutex> lk(frame_mu_);
-                frames_[o.wid] = Frame{o.pw, o.ph, o.px};
+                frames_[o.wid] = Frame{o.pw, o.ph, o.ph, o.px};
             }
             last = o.px;
             out_.present(o.wid, o.pw, o.ph, std::move(o.px));
@@ -1353,7 +1397,7 @@ Streamer::Hit Streamer::hit_test(uint32_t wid, int x, int y) {
     const Frame& f = it->second;
     if (g.independent && g.w > 0 && g.h > 0) {
         x = static_cast<int>(x * double(f.w) / g.w);
-        y = static_cast<int>(y * double(f.h) / g.h);
+        y = static_cast<int>(y * double(f.full_h) / g.h);
     }
     if (x >= f.w - 8 || y >= f.h) return Hit::Chrome;
     // Always give the compositor a grab area along the top edge, even on textured title bars.

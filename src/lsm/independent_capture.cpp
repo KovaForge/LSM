@@ -11,7 +11,7 @@ constexpr char kHelper[] = R"("$HOME/Library/Application Support/LSM/LSMCapture.
 constexpr char kSocket[] = R"("$HOME/Library/Caches/LSM/capture/socket")";
 }
 
-bool CaptureConnection::connect(int port, bool video) {
+bool CaptureConnection::connect(int port, bool video, int version) {
     auto command = ssh_argv(port);
     std::string remote;
     if (video) {
@@ -19,7 +19,7 @@ bool CaptureConnection::connect(int port, bool video) {
             "/usr/bin/open -g " + kHelper + R"( >/dev/null 2>&1 || { echo 'E could not open LSMCapture in the macOS login session'; exit 1; }; )";
     }
     command.push_back(remote + "exec /usr/bin/nc -U " + kSocket);
-    return spawn(command, proc_) && send(video ? "VIDEO 1" : "INPUT 1");
+    return spawn(command, proc_) && send(video ? "VIDEO " + std::to_string(version) : "INPUT 1");
 }
 
 bool CaptureConnection::send(const std::string& line) {

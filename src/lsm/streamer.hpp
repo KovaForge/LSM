@@ -64,6 +64,9 @@ inline std::vector<GuestWindow::Button> parse_buttons(const std::string& field) 
     return out;
 }
 
+// A changed region of a window's frame, in pixels.
+struct PixelRect { int x = 0, y = 0, w = 0, h = 0; };
+
 // Where windows end up. Called from the streamer's threads; implementations must be thread-safe.
 class Presenter {
 public:
@@ -72,6 +75,11 @@ public:
     virtual void destroy(uint32_t wid) = 0;
     // Premultiplied BGRA, w*4 stride.
     virtual void present(uint32_t wid, int w, int h, std::vector<uint8_t>&& px) = 0;
+    // Changed regions of the last frame (same w and h): px holds each rect's rows (rect.w*4
+    // bytes each), one rect after the other. A presenter without the last frame skips them.
+    virtual void present_rects(uint32_t wid, int w, int h, std::vector<PixelRect>&& rects, std::vector<uint8_t>&& px) {
+        (void)wid; (void)w; (void)h; (void)rects; (void)px;
+    }
     virtual void guest_clipboard(const std::string& text) = 0;
     // Tiling: Streamer::arrange finished. fits is false when the window kept a size of its own
     // (fixed-size windows like Calculator, or a minimum size larger than the tile).
@@ -135,7 +143,8 @@ private:
         bool created = false;
         uint64_t captured_frames = 0;
     };
-    struct Frame { int w = 0, h = 0; std::vector<uint8_t> px; };
+    // The top rows of the last frame (hit tests need the title bar only); full_h is the frame's height.
+    struct Frame { int w = 0, h = 0, full_h = 0; std::vector<uint8_t> px; };
 
     struct Input {
         enum Kind { Focus, Move, Button, Wheel, Key, Release, Dismiss, Close, Resize };
@@ -169,6 +178,11 @@ private:
     std::string absolute_events(int gx, int gy) const;
     bool to_guest(uint32_t wid, double lx, double ly, int& gx, int& gy, Win* win = nullptr) const;
     void after_connect();
+    void preload_apps();
+    // Protocol 2: the guest's keyboard focus, checked here instead of asking the guest.
+    bool keyboard_target(uint32_t wid) const;
+    bool direct_point(uint32_t wid, int x, int y, int& gx, int& gy) const;
+    void keep_title_rows(uint32_t wid, int w, int h, const uint8_t* px, int x0, int y0, int rw, int rh);
 
     Presenter& out_;
     std::string vm_, vm_dir_, root_;
@@ -178,6 +192,9 @@ private:
     std::atomic<bool> running_{false}, watching_{false}, vnc_live_{false};
     std::atomic<int64_t> last_input_ms_{0}, stack_changed_ms_{0};
     std::atomic<double> scale_{1.0};
+    std::atomic<uint32_t> focus_{0};          // protocol 2: the window macOS sends keys to
+    std::atomic<int> protocol_{0};             // of the video connection, 0 while none
+    std::atomic<uint64_t> asked_{0}, direct_{0};   // input checked by LSMCapture, and here
 
     mutable std::mutex mu_;
     std::map<uint32_t, Win> wins_;

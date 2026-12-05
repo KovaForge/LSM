@@ -140,15 +140,36 @@ bool SdlPresenter::init(std::string& err) {
     return true;
 }
 
+namespace {
+// Copies regions (rows of rect.w*4 bytes, one rect after the other) into a whole frame w wide.
+void patch(std::vector<uint8_t>& frame, int w, const std::vector<PixelRect>& rects, const std::vector<uint8_t>& px) {
+    size_t at = 0;
+    for (const auto& r : rects) {
+        for (int y = 0; y < r.h; ++y)
+            std::memcpy(&frame[(size_t(r.y + y) * w + r.x) * 4], &px[at + size_t(y) * r.w * 4], size_t(r.w) * 4);
+        at += size_t(r.w) * r.h * 4;
+    }
+}
+}
+
 void SdlPresenter::push(Op&& op) {
     {
         std::lock_guard<std::mutex> lk(q_mu_);
-        // A newer frame for the same window replaces one not shown yet.
+        // A newer frame for the same window replaces one not shown yet. Regions go into it.
         if (op.kind == Op::Present) {
             for (auto it = q_.rbegin(); it != q_.rend(); ++it) {
                 if ((it->kind == Op::Destroy && it->wid == op.wid) ||
                     (it->kind == Op::Upsert && it->g.wid == op.wid)) break;
-                if (it->kind == Op::Present && it->wid == op.wid) { *it = std::move(op); goto wake; }
+                if (it->kind != Op::Present || it->wid != op.wid) continue;
+                if (op.rects.empty()) { *it = std::move(op); goto wake; }
+                if (it->w != op.w || it->h != op.h) break;
+                if (it->rects.empty()) {
+                    patch(it->px, it->w, op.rects, op.px);
+                } else {
+                    it->rects.insert(it->rects.end(), op.rects.begin(), op.rects.end());
+                    it->px.insert(it->px.end(), op.px.begin(), op.px.end());
+                }
+                goto wake;
             }
         }
         q_.push_back(std::move(op));
@@ -164,6 +185,9 @@ void SdlPresenter::destroy(uint32_t wid) { Op o; o.kind = Op::Destroy; o.wid = w
 void SdlPresenter::present(uint32_t wid, int w, int h, std::vector<uint8_t>&& px) {
     Op o; o.kind = Op::Present; o.wid = wid; o.w = w; o.h = h; o.px = std::move(px); push(std::move(o));
 }
+void SdlPresenter::present_rects(uint32_t wid, int w, int h, std::vector<PixelRect>&& rects, std::vector<uint8_t>&& px) {
+    Op o; o.kind = Op::Present; o.wid = wid; o.w = w; o.h = h; o.rects = std::move(rects); o.px = std::move(px); push(std::move(o));
+}
 void SdlPresenter::guest_clipboard(const std::string& text) { Op o; o.kind = Op::Clip; o.text = text; push(std::move(o)); }
 void SdlPresenter::arranged(uint32_t wid, bool fits) { Op o; o.kind = Op::Fit; o.wid = wid; o.w = fits; push(std::move(o)); }
 
@@ -173,7 +197,10 @@ void SdlPresenter::apply(Op& op) {
     switch (op.kind) {
         case Op::Upsert: do_upsert(op.g, op.scale); break;
         case Op::Destroy: do_destroy(op.wid); break;
-        case Op::Present: do_present(op.wid, op.w, op.h, std::move(op.px)); break;
+        case Op::Present:
+            if (op.rects.empty()) do_present(op.wid, op.w, op.h, std::move(op.px));
+            else do_present_rects(op.wid, op.w, op.h, op.rects, op.px);
+            break;
         case Op::Addr:
             if (auto it = wins_.find(op.wid); it != wins_.end()) {
                 it->second.hypr_addr = op.text;
@@ -440,6 +467,27 @@ void SdlPresenter::draw_traffic_lights(HostWin& hw, const SDL_FRect& dst) {
         else SDL_SetRenderDrawColor(hw.ren, 208, 208, 208, 255);
         fill_round(dst.x + (bx - r) * sx, dst.y + (by - r) * sy, d * sx, d * sy, r * sx);
     }
+}
+
+void SdlPresenter::do_present_rects(uint32_t wid, int w, int h, const std::vector<PixelRect>& rects,
+                                    const std::vector<uint8_t>& px) {
+    auto it = wins_.find(wid);
+    if (it == wins_.end()) {
+        // The window waits for its parent: keep its waiting frame current.
+        if (auto p = pending_frames_.find(wid); p != pending_frames_.end() && p->second.w == w && p->second.h == h)
+            patch(p->second.px, w, rects, px);
+        return;
+    }
+    HostWin& hw = it->second;
+    // Without the frame these regions change, wait for the next whole one.
+    if (hw.dismissed || !hw.tex || hw.tw != w || hw.th != h) return;
+    size_t at = 0;
+    for (const auto& r : rects) {
+        const SDL_Rect area{r.x, r.y, r.w, r.h};
+        SDL_UpdateTexture(hw.tex, &area, px.data() + at, r.w * 4);
+        at += size_t(r.w) * r.h * 4;
+    }
+    if (hw.shown) redraw(hw.inline_root ? wins_.at(hw.inline_root) : hw);
 }
 
 void SdlPresenter::do_present(uint32_t wid, int w, int h, std::vector<uint8_t>&& px) {
