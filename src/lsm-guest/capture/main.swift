@@ -45,7 +45,9 @@ final class CaptureService {
     private var fps: Int32 { version >= 2 ? 60 : 20 }
 
     nonisolated func accept(_ peer: Connection) {
-        switch peer.line() {
+        let greeting = peer.line()
+        peer.receiveTimeout(0)
+        switch greeting {
         case "VIDEO 1":
             Task { await capture(peer, version: 1) }
         case "VIDEO 2":
@@ -244,7 +246,32 @@ do {
                 break
             }
             let peer = Connection(fd)
-            DispatchQueue.global().async { service.accept(peer) }
+            DispatchQueue.global().async {
+                peer.receiveTimeout(5)
+                service.accept(peer)
+            }
+        }
+    }
+    if let vsock = listenVsock() {
+        if let token = writeToken(directory + "/token") {
+            DispatchQueue.global().async {
+                defer { close(vsock) }
+                while true {
+                    let fd = accept(vsock, nil, nil)
+                    if fd < 0 {
+                        if errno == EINTR { continue }
+                        break
+                    }
+                    let peer = Connection(fd)
+                    DispatchQueue.global().async {
+                        peer.receiveTimeout(5)
+                        guard peer.line() == "AUTH " + token else { return }
+                        service.accept(peer)
+                    }
+                }
+            }
+        } else {
+            close(vsock)
         }
     }
     NSApplication.shared.run()

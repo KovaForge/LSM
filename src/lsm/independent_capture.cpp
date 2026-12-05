@@ -1,32 +1,103 @@
 #include "independent_capture.hpp"
 #include "provision.hpp"
 
+#include <fcntl.h>
+#include <linux/vm_sockets.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include <cerrno>
+#include <mutex>
 
 namespace lsm::lnx {
 namespace {
 constexpr char kHelper[] = R"("$HOME/Library/Application Support/LSM/LSMCapture.app")";
 constexpr char kSocket[] = R"("$HOME/Library/Caches/LSM/capture/socket")";
+
+std::mutex token_mu;
+std::string token;   // LSMCapture's vsock token, read over SSH once per helper start
+std::string read_token(int port) {
+    {
+        std::lock_guard lock(token_mu);
+        if (!token.empty()) return token;
+    }
+    auto command = ssh_argv(port);
+    command.emplace_back(R"(cat "$HOME/Library/Caches/LSM/capture/token")");
+    std::string out;
+    if (run(command, &out, 1500) != 0 || out.size() != 48 ||
+        out.find_first_not_of("0123456789abcdef") != std::string::npos) return {};
+    std::lock_guard lock(token_mu);
+    if (token.empty()) token = out;
+    return token;
+}
 }
 
-bool CaptureConnection::connect(int port, bool video, int version) {
+// Probe the socket before using SSH. An old helper or a VM without the device doesn't
+// have a listener, and a cold guest may not have reached the desktop yet.
+bool CaptureConnection::connect_vsock(int port, const std::string& hello,
+                                      const std::atomic<bool>& running, std::string& reply) {
+    const int fd = ::socket(AF_VSOCK, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return false;
+    const timeval limit{0, 200000};
+    if (setsockopt(fd, AF_VSOCK, SO_VM_SOCKETS_CONNECT_TIMEOUT, &limit, sizeof limit) != 0) {
+        ::close(fd);
+        return false;
+    }
+    sockaddr_vm address{};
+    address.svm_family = AF_VSOCK;
+    address.svm_cid = kVsockCid;
+    address.svm_port = kVsockPort;
+    if (::connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof address) != 0) {
+        ::close(fd);
+        return false;
+    }
+    const auto secret = read_token(port);
+    const int writer = secret.empty() ? -1 : fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    if (writer < 0) {
+        ::close(fd);
+        return false;
+    }
+    proc_.out_r = fd;
+    proc_.in_w = writer;
+    vsock_ = true;
+    if (send("AUTH " + secret) && send(hello) && line(reply, running, 1500, 4096) &&
+        (reply == "H 1" || reply.starts_with("E "))) return true;
+
+    {
+        std::lock_guard lock(token_mu);
+        if (token == secret) token.clear();
+    }
+    kill_proc(proc_);
+    vsock_ = false;
+    buffer_.clear();
+    offset_ = 0;
+    reply.clear();
+    return false;
+}
+
+bool CaptureConnection::connect(int port, bool video, int version,
+                                const std::atomic<bool>& running, std::string& reply) {
+    const std::string hello = video ? "VIDEO " + std::to_string(version) : "INPUT 1";
+    if (env("VSOCK") != "0" && connect_vsock(port, hello, running, reply)) return true;
+    if (!running.load()) return false;
     auto command = ssh_argv(port);
     std::string remote;
     if (video) {
         remote = std::string("test -x ") + kHelper + R"(/Contents/MacOS/LSMCapture || { echo 'E run lsm capture-setup first'; exit 1; }; )" +
-            "/usr/bin/open -g " + kHelper + R"( >/dev/null 2>&1 || { echo 'E could not open LSMCapture in the macOS login session'; exit 1; }; )";
+            "/usr/bin/open -g " + kHelper + R"( >/dev/null 2>&1 || exit 1; )";
     }
-    command.push_back(remote + "exec /usr/bin/nc -U " + kSocket);
-    return spawn(command, proc_) && send(video ? "VIDEO " + std::to_string(version) : "INPUT 1");
+    // Only try the legacy protocol when nc actually connected and the helper closed it.
+    // An SSH failure or a missing socket during boot is not a version mismatch.
+    command.push_back(remote + "/usr/bin/nc -U " + kSocket + (video ? " && printf 'L\\n'" : ""));
+    return spawn(command, proc_) && send(hello) && line(reply, running, video ? 5000 : 1500, 4096);
 }
 
 bool CaptureConnection::send(const std::string& line) {
     const std::string bytes = line + "\n";
     size_t pos = 0;
     while (pos < bytes.size()) {
-        const auto n = ::write(proc_.in_w, bytes.data() + pos, bytes.size() - pos);
+        const auto n = vsock_ ? ::send(proc_.in_w, bytes.data() + pos, bytes.size() - pos, MSG_NOSIGNAL)
+                              : ::write(proc_.in_w, bytes.data() + pos, bytes.size() - pos);
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return false;
         pos += static_cast<size_t>(n);

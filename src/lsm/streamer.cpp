@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <climits>
 #include <cstring>
@@ -196,8 +197,10 @@ Streamer::Streamer(Presenter& out, std::string vm, int ssh_port, CaptureMode mod
 
 Streamer::~Streamer() { stop(); }
 
-void Streamer::start() {
+void Streamer::start(const std::vector<std::string>& apps) {
     if (running_.exchange(true)) return;
+    startup_apps_ = apps;
+    opening_apps_.store(!apps.empty());
     fs::create_directories(root_ + "/tmp");
     if (mode_ == CaptureMode::Independent) {
         watch_t_ = std::thread(&Streamer::independent_watch, this);
@@ -211,8 +214,14 @@ void Streamer::start() {
     }
 }
 
+void Streamer::initial_launch_complete() {
+    opening_apps_.store(false);
+    opening_apps_.notify_all();
+}
+
 void Streamer::stop() {
     if (!running_.exchange(false)) return;
+    initial_launch_complete();
     if (int p = watch_pid_.load(); p > 0) ::kill(p, SIGTERM);
     if (int s = vnc_sock_.load(); s >= 0) shutdown(s, SHUT_RDWR);
     in_cv_.notify_all();
@@ -278,19 +287,26 @@ void Streamer::set_guest_clipboard(const std::string& text) {
 // The apps opened last, newest first, one per line (at most 10).
 static std::string recent_apps_path() { return lsm_root() + "/recent-apps"; }
 
+static std::string bundle_key(std::string id) {
+    for (auto& ch : id) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return id;
+}
+
 static std::vector<std::string> recent_apps() {
     std::vector<std::string> out;
+    std::set<std::string> seen;
     std::istringstream in(read_file(recent_apps_path()));
     for (std::string line; std::getline(in, line) && out.size() < 10;)
-        if (valid_bundle_id(line) && std::find(out.begin(), out.end(), line) == out.end()) out.push_back(line);
+        if (valid_bundle_id(line) && seen.insert(bundle_key(line)).second) out.push_back(line);
     return out;
 }
 
 static void remember_app(const std::string& app) {
     if (!valid_bundle_id(app)) return;
     std::string list = app + "\n";
+    const auto key = bundle_key(app);
     for (const auto& other : recent_apps())
-        if (other != app) list += other + "\n";
+        if (bundle_key(other) != key) list += other + "\n";
     write_file(recent_apps_path(), list);
 }
 
@@ -301,11 +317,23 @@ void Streamer::preload_apps() {
     int count = 3;
     if (const auto v = setting("preload-apps"); !v.empty()) count = std::clamp(std::atoi(v.c_str()), 0, 9);
     auto apps = recent_apps();
+    std::erase_if(apps, [&](const std::string& id) {
+        return std::ranges::any_of(startup_apps_, [&](const std::string& app) {
+            return bundle_key(id) == bundle_key(app);
+        });
+    });
     if (apps.size() > size_t(count)) apps.resize(count);
     if (apps.empty()) return;
     std::string cmd;
-    for (const auto& id : apps)
-        cmd += "[ -n \"$(lsappinfo find bundleid=" + id + ")\" ] || open -g -j -b " + sh_quote(id) + " >/dev/null 2>&1; ";
+    for (const auto& id : apps) {
+        const auto key = bundle_key(id);
+        const auto running = [](const std::string& value) {
+            return "[ -n \"$(lsappinfo find " + sh_quote("bundleid=" + value) + ")\" ] || ";
+        };
+        cmd += running(id);
+        if (key != id) cmd += running(key);
+        cmd += "open -g -j -b " + sh_quote(id) + " >/dev/null 2>&1; ";
+    }
     std::string out;
     quick(cmd + "true", &out, 30000);
     log_line("stream", "preloaded in macOS: " + std::to_string(apps.size()) + " recent app(s)");
@@ -317,7 +345,18 @@ bool Streamer::launch_app(const std::string& app, std::string& err) {
     else if (app.find('.') != std::string::npos) cmd = "open -b " + sh_quote(app);
     else cmd = "open -a " + sh_quote(app);
     std::string out;
-    int rc = quick(cmd, &out, 30000);
+    int rc = 1;
+    const auto started = now_ms();
+    for (int attempt = 0; attempt < 3 && running(); ++attempt) {
+        out.clear();
+        rc = quick(cmd, &out, 30000);
+        // LaunchServices can time out while the login session is still starting.
+        if (rc == 0 || out.find("with error -1712.") == std::string::npos || attempt == 2) break;
+        sleep_ms(300 * (attempt + 1));
+    }
+    if (env("TRACE_STARTUP") == "1")
+        log_line("stream", "open " + app + " returned " + std::to_string(rc) + " after " +
+                 std::to_string(now_ms() - started) + " ms");
     if (rc != 0) { err = out.empty() ? "exit " + std::to_string(rc) : out; return false; }
     last_input_ms_.store(now_ms());
     remember_app(app);
@@ -402,6 +441,9 @@ void Streamer::after_connect() {
     // Apply the runtime profile once per window session.
     if (profile_t_.joinable()) return;
     profile_t_ = std::thread([this] {
+        // Requested apps get the first turn through LaunchServices and the SSH command channel.
+        opening_apps_.wait(true);
+        if (!running()) return;
         if (mode_ == CaptureMode::DesktopCrop) {
             quick("mkdir -p ~/Library/Caches/LSM/icons ~/Library/Caches/LSM/inbox", nullptr, 15000);
             // An account made offline has no SecureToken; Tahoe then starts its per-user Setup Assistant

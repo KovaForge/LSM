@@ -98,9 +98,13 @@ void apply_profile() {
     if (fs::exists(lsm_root() + "/runtime-ready") && toml.find("REIMS_VGPU_WINDOW = \"0\"") == std::string::npos)
         reims("set", {kVm, "--env", "REIMS_VGPU_WINDOW=0"});
     const std::string cap = qmp_socket(kVm, "cap");
-    if (toml.find(cap) == std::string::npos)
+    // vsock carries LSMCapture's frames (see independent_capture.hpp) where the host has it.
+    const std::string vsock = "vhost-vsock-pci,guest-cid=" + std::to_string(kVsockCid);
+    const bool can_vsock = access("/dev/vhost-vsock", R_OK | W_OK) == 0;
+    if (toml.find(cap) == std::string::npos || (can_vsock && toml.find(vsock) == std::string::npos))
         reims("set", {kVm, "--extra-args", "-vnc 127.0.0.1:15,display=gfx -set drive.disk.detect-zeroes=on -qmp unix:" +
-                    qmp_socket(kVm, "in") + ",server=on,wait=off -qmp unix:" + cap + ",server=on,wait=off"});
+                    qmp_socket(kVm, "in") + ",server=on,wait=off -qmp unix:" + cap + ",server=on,wait=off" +
+                    (can_vsock ? " -device " + vsock : "")});
 }
 
 bool ensure_running() {
@@ -120,7 +124,17 @@ bool ensure_running() {
         apply_profile();
         log_line("lsm", "starting the macOS runtime");
         std::string out;
-        if (reims("start", {kVm}, &out) != 0) { std::cerr << out << "\nThe macOS runtime didn't start.\n"; return false; }
+        bool started = false;
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            if (reims("start", {kVm}, &out) == 0) {
+                started = true;
+                break;
+            }
+            // After a clean shutdown, QMP can close before systemd releases QEMU's scope.
+            if (out.find("though its pid file names no running QEMU") == std::string::npos) break;
+            if (attempt < 2) sleep_ms(300);
+        }
+        if (!started) { std::cerr << out << "\nThe macOS runtime didn't start.\n"; return false; }
     } else {
         std::string r;
         QmpClient(vm_dir(kVm) + "/qmp.sock").execute("{\"execute\":\"cont\"}", r);   // paused: resume
@@ -185,6 +199,25 @@ int listen_control() {
 // Sends a request to a running `lsm run`. Returns false when none is running.
 bool request(const std::string& line, std::string& reply) { return session_request(line, reply); }
 
+int cmd_pause() {
+    std::string reply;
+    session_request("quit", reply, 2000);
+    const auto deadline = now_ms() + 5000;
+    while (session_request("status", reply, 250)) {
+        if (now_ms() >= deadline) {
+            std::cerr << "The LSM window session did not close. macOS is still running.\n";
+            return 1;
+        }
+        reply.clear();
+        sleep_ms(50);
+    }
+    if (!QmpClient(vm_dir(kVm) + "/qmp.sock").execute(R"({"execute":"stop"})", reply)) {
+        std::cerr << "Could not pause macOS. Is the runtime running?\n";
+        return 1;
+    }
+    return 0;
+}
+
 CaptureMode configured_capture_mode() {
     return setting("capture-mode") == "independent" ? CaptureMode::Independent : CaptureMode::DesktopCrop;
 }
@@ -214,7 +247,7 @@ int cmd_run(const std::vector<std::string>& apps, CaptureMode mode = configured_
     if (!view.init(err)) { std::cerr << "SDL: " << err << "\n"; return 1; }
     Streamer st(view, kVm, kSshPort, mode);
     view.attach(&st);
-    st.start();
+    st.start(apps);
     int ls = listen_control();
     std::thread srv;
     if (ls >= 0) srv = std::thread(serve, std::ref(st), std::ref(view), ls);
@@ -223,13 +256,14 @@ int cmd_run(const std::vector<std::string>& apps, CaptureMode mode = configured_
         launch = std::thread([&st, apps] {
             if (const auto error = wait_for_capture(st, 3000); !error.empty()) {
                 if (st.running()) log_line("lsm", "couldn't open apps: " + error);
-                return;
+            } else {
+                for (auto& a : apps) {
+                    if (!st.running() || !st.watching()) break;
+                    std::string e;
+                    if (!st.launch_app(a, e)) log_line("lsm", "couldn't open " + a + ": " + e);
+                }
             }
-            for (auto& a : apps) {
-                if (!st.running() || !st.watching()) break;
-                std::string e;
-                if (!st.launch_app(a, e)) log_line("lsm", "couldn't open " + a + ": " + e);
-            }
+            st.initial_launch_complete();
         });
     }
     log_line("lsm", "waiting for macOS (first start can take a minute); Ctrl+C to quit (the runtime keeps running)");
@@ -528,6 +562,7 @@ void usage() {
         "  lsm run [--independent|--desktop-crop] [app ...]  show macOS app windows\n"
         "  lsm capture-setup              install the independent capture helper in macOS\n"
         "  lsm disconnect                 close the window session; keep macOS running\n"
+        "  lsm pause                      close the window session and pause macOS until lsm open or run\n"
         "  lsm status                     show capture mode and current guest windows\n"
         "  lsm open <app>                 open a Mac app: bundle id (com.apple.Safari), name, or /path\n"
         "  lsm install <file>             install a .dmg/.pkg/.zip/.app into the runtime\n"
@@ -556,7 +591,7 @@ int main(int argc, char** argv) {
     const std::string cmd = args[0];
     std::vector<std::string> rest(args.begin() + 1, args.end());
     // These take no arguments: `lsm stop --help` must not shut macOS down.
-    for (const char* bare : {"doctor", "status", "stop", "integration", "disconnect"})
+    for (const char* bare : {"doctor", "status", "pause", "stop", "integration", "disconnect"})
         if (cmd == bare && !rest.empty()) { usage(); return 2; }
     if (cmd == "doctor") return cmd_doctor();
     if (cmd == "setup") {
@@ -626,6 +661,7 @@ int main(int argc, char** argv) {
     }
     if (cmd == "config") return cmd_config(rest);
     if (cmd == "disconnect") { std::string r; request("quit", r); return 0; }
+    if (cmd == "pause") return cmd_pause();
     if (cmd == "stop") {
         std::string r;
         request("quit", r);   // close the window session first

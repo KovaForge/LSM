@@ -49,12 +49,12 @@ void Streamer::independent_watch() {
         CaptureConnection video;
         std::string line, error;
         bool rejected = false;
-        const auto tried = now_ms();
-        if (video.connect(ssh_port_, true, version) && video.line(line, running_, 5000, 4096) && line == "H 1") {
+        if (video.connect(ssh_port_, true, version, running_, line) && line == "H 1") {
             protocol_.store(version);
             watching_.store(true);
-            capture_status(version >= 2 ? "independent window capture connected" :
-                                          "independent window capture connected (older LSMCapture: run lsm capture-setup)");
+            capture_status(std::string(version >= 2 ? "independent window capture connected" :
+                                                      "independent window capture connected (older LSMCapture: run lsm capture-setup)") +
+                           (video.over_vsock() ? " over vsock" : " over SSH"));
             after_connect();
             while (running() && video.line(line, running_, 5000, 2'000'000)) {
                 if (line == "K") continue;
@@ -141,10 +141,11 @@ void Streamer::independent_watch() {
             focus_.store(0);
             apply_window_list(kDisconnected);
         } else if (line.starts_with("E ")) {
-            rejected = true;
             error = line.substr(2);
-        } else if (version == 2 && line.empty() && running() && now_ms() - tried < 4000) {
-            // An LSMCapture from before protocol 2 closes the connection: ask it for protocol 1.
+            // The previous session's writer may still be shutting down after disconnect.
+            rejected = error != "another capture session is connected";
+        } else if (version == 2 && line == "L" && running()) {
+            // The SSH relay connected, but the helper closed it without a greeting.
             version = 1;
             continue;
         }
@@ -262,7 +263,7 @@ void Streamer::independent_input() {
         if (!watching()) { relay.reset(); return reply; }
         if (!relay) {
             relay = std::make_unique<CaptureConnection>();
-            if (!relay->connect(ssh_port_, false) || !relay->line(reply, running_, 1500, 128) || reply != "H 1") {
+            if (!relay->connect(ssh_port_, false, 1, running_, reply) || reply != "H 1") {
                 relay.reset();
                 return std::string();
             }

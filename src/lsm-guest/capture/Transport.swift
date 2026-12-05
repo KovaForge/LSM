@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import Security
 
 // Only reachable by the VM account over SSH. A video consumer and the input relay
 // use separate connections so a large frame cannot delay an input verification.
@@ -28,6 +29,52 @@ func listenSocket(_ path: String) throws -> Int32 {
     return fd
 }
 
+// vsock bypasses SSH and QEMU's user network. Any process on the Linux host can reach the
+// port, so a connection first sends
+// "AUTH <token>": the token is in a file only the VM account (that is, LSM over SSH) can read.
+let vsockPort: UInt32 = 19539
+
+private struct VsockAddress {   // struct sockaddr_vm, <sys/vsock.h>
+    var len = UInt8(MemoryLayout<VsockAddress>.size)
+    var family = sa_family_t(40)   // AF_VSOCK
+    var reserved: UInt16 = 0
+    var port: UInt32
+    var cid: UInt32 = 0xFFFF_FFFF   // VMADDR_CID_ANY
+}
+
+func listenVsock() -> Int32? {
+    let fd = socket(40, SOCK_STREAM, 0)
+    guard fd >= 0 else { return nil }
+    var address = VsockAddress(port: vsockPort)
+    let bound = withUnsafePointer(to: &address) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<VsockAddress>.size)) }
+    }
+    guard bound == 0, listen(fd, 4) == 0 else {
+        close(fd)
+        return nil
+    }
+    return fd
+}
+
+// A new random token in `path`, readable by the VM account only.
+func writeToken(_ path: String) -> String? {
+    var bytes = [UInt8](repeating: 0, count: 24)
+    let status = bytes.withUnsafeMutableBytes { buffer in
+        SecRandomCopyBytes(kSecRandomDefault, buffer.count, buffer.baseAddress!)
+    }
+    guard status == errSecSuccess else { return nil }
+    let token = bytes.map { String(format: "%02x", $0) }.joined()
+    unlink(path)
+    let fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0o600)
+    guard fd >= 0 else { return nil }
+    defer { close(fd) }
+    guard token.withCString({ write(fd, $0, token.utf8.count) }) == token.utf8.count else {
+        unlink(path)
+        return nil
+    }
+    return token
+}
+
 final class Connection: @unchecked Sendable {
     private let fd: Int32
 
@@ -40,6 +87,12 @@ final class Connection: @unchecked Sendable {
     }
 
     deinit { close(fd) }
+
+    // Limit the time a new peer can hold the socket without authenticating.
+    func receiveTimeout(_ seconds: Int) {
+        var timeout = timeval(tv_sec: seconds, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout.size(ofValue: timeout)))
+    }
 
     func line() -> String? {
         var bytes = [UInt8]()
@@ -143,6 +196,9 @@ final class VideoMailbox: @unchecked Sendable {
     func write(to peer: Connection) {
         defer { finish() }
         guard peer.send("H 1") else { return }
+        // Linux drops a connection that stays silent for 5 s. Unchanged frames send nothing.
+        let clock = ContinuousClock()
+        var lastSent = clock.now
         while true {
             condition.lock()
             if !ended, scene == nil, clipboard == nil, notice == nil, order.isEmpty {
@@ -176,7 +232,13 @@ final class VideoMailbox: @unchecked Sendable {
                 }
                 condition.unlock()
                 for part in parts ?? [] where !peer.send(part) { return }
-            } else if nextScene == nil, nextClip == nil, nextNotice == nil, !peer.send("K") { return }
+                if parts != nil { lastSent = clock.now }
+            }
+            if nextScene != nil || nextClip != nil || nextNotice != nil { lastSent = clock.now }
+            if clock.now - lastSent >= .seconds(1) {
+                if !peer.send("K") { return }
+                lastSent = clock.now
+            }
         }
     }
 }

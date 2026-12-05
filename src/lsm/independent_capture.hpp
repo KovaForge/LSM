@@ -10,6 +10,11 @@
 namespace lsm::lnx {
 
 enum class CaptureMode { DesktopCrop, Independent };
+
+// LSMCapture over vsock (see Transport.swift): the runtime's vsock address, set in its QEMU
+// options by LSM, and the helper's port.
+constexpr unsigned kVsockCid = 5002061;   // "LSM" in ASCII
+constexpr unsigned kVsockPort = 19539;
 enum class WindowKind { Window, Dialog, Menu, Suggestion, Tooltip, Overlay };
 
 struct CaptureFrame {
@@ -48,15 +53,18 @@ public:
     CaptureConnection& operator=(const CaptureConnection&) = delete;
 
     // version: the protocol to ask for in a video connection (1 or 2).
-    bool connect(int port, bool video, int version = 2);
+    bool connect(int port, bool video, int version, const std::atomic<bool>& running, std::string& reply);
+    bool over_vsock() const { return vsock_; }
     bool send(const std::string& line);
     bool line(std::string& out, const std::atomic<bool>& running, int timeout, size_t max_size);
     bool payload(std::string& out, size_t size, const std::atomic<bool>& running, int timeout);
 
 private:
+    bool connect_vsock(int port, const std::string& hello, const std::atomic<bool>& running, std::string& reply);
     bool fill(const std::atomic<bool>& running, int64_t deadline);
     void compact();
     Proc proc_;
+    bool vsock_ = false;
     std::string buffer_;
     size_t offset_ = 0;
 };

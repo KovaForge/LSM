@@ -74,7 +74,13 @@ final class WindowScene {
     private typealias WindowIDFunction = @convention(c) (AXUIElement, UnsafeMutablePointer<CGWindowID>) -> AXError
     private let windowID: WindowIDFunction? = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "_AXUIElementGetWindow")
         .map { unsafeBitCast($0, to: WindowIDFunction.self) }
-    private let system = AXUIElementCreateSystemWide()
+    private let system: AXUIElement = {
+        let element = AXUIElementCreateSystemWide()
+        // The helper uses this timeout for observers and window elements returned by AX,
+        // too. An app still launching must not hold up the whole scene for seconds.
+        AXUIElementSetMessagingTimeout(element, 0.1)
+        return element
+    }()
     private var axByID: [CGWindowID: AXWindow] = [:]
     private var inWindow: [CGWindowID: CGWindowID] = [:]
     private var lastDocument: [pid_t: CGWindowID] = [:]
@@ -97,9 +103,7 @@ final class WindowScene {
     }
 
     private func appElement(_ pid: pid_t) -> AXUIElement {
-        let app = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(app, 0.1)
-        return app
+        AXUIElementCreateApplication(pid)
     }
 
     private func record(_ ax: AXUIElement, under container: CGWindowID = 0, depth: Int = 0) {

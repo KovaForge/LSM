@@ -48,7 +48,9 @@ final class SceneWaker {
 
     // One observer per regular app; apps that quit drop theirs.
     private func watchApps() {
-        let apps = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
+        let apps = NSWorkspace.shared.runningApplications.filter {
+            $0.activationPolicy == .regular && $0.isFinishedLaunching
+        }
         let pids = Set(apps.map(\.processIdentifier))
         for (pid, observer) in observers where !pids.contains(pid) {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
@@ -64,7 +66,14 @@ final class SceneWaker {
             }
             guard AXObserverCreate(pid, callback, &created) == .success, let observer = created else { continue }
             let app = AXUIElementCreateApplication(pid)
-            for name in Self.notifications { AXObserverAddNotification(observer, app, name as CFString, me) }
+            var registered = false
+            for name in Self.notifications {
+                let result = AXObserverAddNotification(observer, app, name as CFString, me)
+                // Fall back to the scene poll while the app is unresponsive.
+                if result == .cannotComplete { break }
+                if result == .success { registered = true }
+            }
+            guard registered else { continue }
             CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
             observers[pid] = observer
         }

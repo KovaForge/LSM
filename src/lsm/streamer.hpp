@@ -93,7 +93,8 @@ public:
     Streamer(Presenter& out, std::string vm, int ssh_port, CaptureMode mode = CaptureMode::DesktopCrop);
     ~Streamer();
 
-    void start();
+    void start(const std::vector<std::string>& apps = {});
+    void initial_launch_complete();
     void stop();
 
     // Input from a host window, in its own pixel coordinates.
@@ -188,8 +189,10 @@ private:
     std::string vm_, vm_dir_, root_;
     int ssh_port_;
     const CaptureMode mode_;
+    std::vector<std::string> startup_apps_;
 
     std::atomic<bool> running_{false}, watching_{false}, vnc_live_{false};
+    std::atomic<bool> opening_apps_{false};
     std::atomic<int64_t> last_input_ms_{0}, stack_changed_ms_{0};
     std::atomic<double> scale_{1.0};
     std::atomic<uint32_t> focus_{0};          // protocol 2: the window macOS sends keys to
