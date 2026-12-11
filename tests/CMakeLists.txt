@@ -18,6 +18,12 @@ add_executable(lsm-window-scene-test window_scene.cpp)
 target_include_directories(lsm-window-scene-test PRIVATE ${PROJECT_SOURCE_DIR}/src/lsm)
 add_test(NAME window-scene COMMAND lsm-window-scene-test)
 
+# FORK PATCH: #1 - Computer Use: the pixel mapping, the PNG encoding and the QMP commands.
+add_executable(lsm-computer-use-test computer_use.cpp)
+target_compile_options(lsm-computer-use-test PRIVATE -Wall -Wextra)
+target_link_libraries(lsm-computer-use-test PRIVATE lsm-computer-use)
+add_test(NAME computer-use COMMAND lsm-computer-use-test)
+
 add_executable(lsm-capture-frame-test capture_frame.cpp)
 target_link_libraries(lsm-capture-frame-test PRIVATE lsm-capture-frame)
 add_test(NAME capture-frame COMMAND lsm-capture-frame-test)
