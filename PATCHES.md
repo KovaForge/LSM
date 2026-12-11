@@ -1,6 +1,6 @@
 # Our patches on LSM
 
-Base: upstream `v0.1.0-alpha.12` (`fe570a8`). Our host install builds branch `fork/v0.1.0-alpha.12` as `0.1.0-alpha.12+fork.1`.
+Base: upstream `v0.1.0-alpha.12` (`fe570a8`). Our host install builds branch `fork/v0.1.0-alpha.12` as `0.1.0-alpha.12+kovaforge.1`.
 Check this list against the branch: `git log --no-merges v0.1.0-alpha.12..fork/v0.1.0-alpha.12`.
 
 | # | Where | What was wrong | Our issue | Commits | Upstream |

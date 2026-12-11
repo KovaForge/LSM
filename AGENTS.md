@@ -9,9 +9,9 @@ Forked by: Vladislava Kova
 Follow `/home/mike/Work/BriarForge/skills/grow-together/SKILL.md`:
 - Work on release-based fork branches (starting with `fork/v0.1.0-alpha.12`). Never push upstream `main` or upstream release tags to `KovaForge/LSM` (GitHub Actions are disabled on this fork to prevent accidental `release.yml` runs).
 - One fix, one commit, with tests and a matching row in `PATCHES.md`. Mark edits in upstream files with `// FORK PATCH: #<issue>`.
-- After every approved patch, bump the build version suffix (`0.1.0-alpha.12+fork.N`), rebuild and install into `~/.local` via CMake, and verify `lsm --version`:
+- After every approved patch, bump the build version suffix (`0.1.0-alpha.12+kovaforge.N`), rebuild and install into `~/.local` via CMake, and verify `lsm --version`:
   ```sh
-  cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DLSM_LAUNCHER=ON -DLSM_BUILD_VERSION="0.1.0-alpha.12+fork.N"
+  cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DLSM_LAUNCHER=ON -DLSM_BUILD_VERSION="0.1.0-alpha.12+kovaforge.N"
   cmake --build build && cmake --install build --prefix "$HOME/.local"
   ```
 - Offer generalizable fixes back to `janoschbl/LSM` as clean PRs branched from `upstream/main` (only after Mike's go-ahead).
