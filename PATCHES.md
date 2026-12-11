@@ -5,7 +5,7 @@ Check this list against the branch: `git log --no-merges v0.1.0-alpha.12..fork/v
 
 | # | Where | What was wrong | Our issue | Commits | Upstream |
 |---|---|---|---|---|---|
-| 1 | `src/lsm` CLI + QMP | No host-side Computer Use CLI for screenshots or mouse/keyboard input on macOS GUI dialogs (e.g. Xcode CLT, TCC prompts, ShareX Rust UI testing) | #1 | (see `git log`) | branch ready (pending review) |
+| 1 | `src/lsm` CLI + QMP | No host-side Computer Use CLI for screenshots or mouse/keyboard input on macOS GUI dialogs (e.g. Xcode CLT, TCC prompts, ShareX Rust UI testing) | #1 | `168ce09` | https://github.com/janoschbl/LSM/pull/15 |
 
 ## Details
 
