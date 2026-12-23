@@ -15,6 +15,8 @@ std::string b64_decode(const std::string& in);
 
 // Single-quotes s for /bin/sh.
 std::string sh_quote(const std::string& s);
+// FORK PATCH: #2 - one shell command that runs program with exactly these arguments.
+std::string remote_command(const std::string& program, const std::vector<std::string>& args);
 
 // LSM's own files: $LSM_ROOT, else $XDG_DATA_HOME/lsm (~/.local/share/lsm).
 std::string lsm_root();

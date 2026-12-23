@@ -24,6 +24,12 @@ target_compile_options(lsm-computer-use-test PRIVATE -Wall -Wextra)
 target_link_libraries(lsm-computer-use-test PRIVATE lsm-computer-use)
 add_test(NAME computer-use COMMAND lsm-computer-use-test)
 
+# FORK PATCH: #2 - lsm ax: arguments reach the guest unchanged.
+add_executable(lsm-remote-command-test remote_command.cpp)
+target_compile_options(lsm-remote-command-test PRIVATE -Wall -Wextra)
+target_link_libraries(lsm-remote-command-test PRIVATE lsmcore)
+add_test(NAME remote-command COMMAND lsm-remote-command-test)
+
 add_executable(lsm-capture-frame-test capture_frame.cpp)
 target_link_libraries(lsm-capture-frame-test PRIVATE lsm-capture-frame)
 add_test(NAME capture-frame COMMAND lsm-capture-frame-test)

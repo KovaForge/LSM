@@ -288,6 +288,20 @@ int cmd_open(const std::string& app) {
     return cmd_run({app});
 }
 
+// FORK PATCH: #2 - the arguments reach cua-driver as given, and there is no terminal in between,
+// so JSON arguments and the MCP stream (`lsm ax mcp`) arrive byte for byte.
+int cmd_ax(const std::vector<std::string>& args) {
+    auto a = ssh_argv(kSshPort);
+    a.insert(a.begin() + 1, "-T");
+    a.push_back(remote_command("/Applications/CuaDriverLocal.app/Contents/MacOS/cua-driver-local", args));
+    std::vector<char*> av;
+    for (auto& s : a) av.push_back(s.data());
+    av.push_back(nullptr);
+    execvp(av[0], av.data());
+    perror("ssh");
+    return 1;
+}
+
 int cmd_doctor() {
     auto line = [](bool ok, const std::string& what, const std::string& hint = "") {
         std::cout << (ok ? "  ok    " : "  FAIL  ") << what << (ok || hint.empty() ? "" : "  -> " + hint) << "\n";
@@ -584,6 +598,9 @@ void usage() {
         "  lsm scroll <x> <y> <delta>     scroll in the runtime (up is positive)\n"
         "  lsm key <qcode> [qcode ...]    press a key or a chord (lsm key meta_l v)\n"
         "  lsm type <text>                type text into the runtime\n"
+        // FORK PATCH: #2
+        "  lsm ax <command> [args]        read and press Mac controls by name (cua-driver in macOS):\n"
+        "                                 lsm ax call list_windows | lsm ax mcp | lsm ax status\n"
         "  lsm stop                       shut the runtime down\n"
         "  lsm config [key [value]]       show or change a setting\n"
         "  lsm --version                  print the version\n\n"
@@ -662,6 +679,8 @@ int main(int argc, char** argv) {
     if (cmd == "screenshot" || cmd == "move" || cmd == "click" || cmd == "drag" || cmd == "scroll" ||
         cmd == "key" || cmd == "type")
         return computer_use_command(cmd, rest);
+    // FORK PATCH: #2 - run the guest's cua-driver over SSH: controls by name instead of by pixel.
+    if (cmd == "ax" && !rest.empty()) return cmd_ax(rest);
     if (cmd == "install" && rest.size() == 1) return cmd_install(rest[0]);
     if (cmd == "desktop") return cmd_desktop(rest);
     if (cmd == "apps") return cmd_apps(rest);

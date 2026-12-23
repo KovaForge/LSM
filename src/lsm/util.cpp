@@ -74,6 +74,13 @@ std::string sh_quote(const std::string& s) {
     return o + "'";
 }
 
+// FORK PATCH: #2
+std::string remote_command(const std::string& program, const std::vector<std::string>& args) {
+    std::string o = sh_quote(program);
+    for (const auto& a : args) o += " " + sh_quote(a);
+    return o;
+}
+
 static std::string env_or(const char* name, const std::string& fallback) {
     const char* v = std::getenv(name);
     return (v && *v) ? std::string(v) : fallback;
