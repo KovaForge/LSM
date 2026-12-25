@@ -9,6 +9,9 @@
 
 #include <SDL3/SDL.h>
 
+#include <csignal>
+#include <unistd.h>
+
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -24,6 +27,9 @@ namespace lsm::lnx {
 
 namespace {
 
+// The most lines one scroll takes: it holds the QMP socket while it runs.
+constexpr int kMaxScroll = 300;
+
 // The buttons the guest's pointer has.
 const char* kButtons[] = {"left", "right", "middle"};
 
@@ -31,28 +37,6 @@ bool known_button(const std::string& b) {
     for (const char* k : kButtons)
         if (b == k) return true;
     return false;
-}
-
-std::string json_escape(const std::string& s) {
-    std::string out;
-    for (char c : s) {
-        switch (c) {
-            case '"': out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\n': out += "\\n"; break;
-            case '\r': out += "\\r"; break;
-            case '\t': out += "\\t"; break;
-            default:
-                if (static_cast<unsigned char>(c) < 0x20) {
-                    char buf[8];
-                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c) & 0xff);
-                    out += buf;
-                } else {
-                    out += c;
-                }
-        }
-    }
-    return out;
 }
 
 bool parse_int(const std::string& s, int& out) {
@@ -83,6 +67,10 @@ bool parse_options(const std::vector<std::string>& args, Options& o, std::string
     for (size_t i = 0; i < args.size(); ++i) {
         const std::string& a = args[i];
         std::string v;
+        if (a == "--") {   // the rest is text, e.g. lsm type -- --version
+            o.pos.insert(o.pos.end(), args.begin() + static_cast<std::ptrdiff_t>(i) + 1, args.end());
+            break;
+        }
         const bool flag_value = a.rfind("--", 0) == 0 && a.find('=') != std::string::npos;
         if (flag_value) v = a.substr(a.find('=') + 1);
         if (a == "--json") { o.json = true; continue; }
@@ -123,11 +111,66 @@ void report_error(const Options& o, const std::string& err) {
     if (o.json) std::cout << "{\"ok\":false,\"error\":\"" << json_escape(err) << "\"}\n";
 }
 
-// The guest's screen: what --screen says, else the runtime's own resolution.
-ScreenSize screen_for(const Options& o, const std::string& vm_dir) {
-    if (o.have_screen) return ScreenSize{o.screen_w, o.screen_h};
-    return screen_size_of_vm(vm_dir);
+std::string format_qmp_error(const std::string& fallback, const std::string& detail) {
+    if (detail.empty()) return fallback;
+    if (detail.rfind("The ", 0) == 0) return detail;
+    return fallback + ": " + detail;
 }
+
+std::string screenshot_tmp_path() {
+    // A file of its own, so screenshots taken at the same time don't read each other's.
+    return runtime_dir() + "/lsm-screenshot-" + std::to_string(getpid()) + ".ppm";
+}
+
+struct FileCleanup {
+    const std::string& path;
+    ~FileCleanup() {
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+    }
+};
+
+struct SigBlockGuard {
+    sigset_t old{};
+    bool active = false;
+    explicit SigBlockGuard(bool enable) {
+        if (!enable) return;
+        sigset_t hold;
+        sigemptyset(&hold);
+        for (int sig : {SIGINT, SIGTERM, SIGHUP}) sigaddset(&hold, sig);
+        active = sigprocmask(SIG_BLOCK, &hold, &old) == 0;
+    }
+    ~SigBlockGuard() {
+        if (active) sigprocmask(SIG_SETMASK, &old, nullptr);
+    }
+};
+
+volatile sig_atomic_t g_stop_signal = 0;
+
+void on_stop_signal(int sig) {
+    g_stop_signal = sig;
+}
+
+struct TypeSignalGuard {
+    static constexpr int kSigs[3] = {SIGINT, SIGTERM, SIGHUP};
+    struct sigaction prev[3]{};
+    bool installed[3]{};
+    TypeSignalGuard() {
+        g_stop_signal = 0;
+        struct sigaction sa{};
+        sa.sa_handler = on_stop_signal;
+        sigemptyset(&sa.sa_mask);
+        sa.sa_flags = 0;   // no SA_RESTART: wake blocking sleep promptly on Ctrl+C
+        for (size_t i = 0; i < 3; ++i)
+            // A signal the caller ignores stays ignored, e.g. SIGHUP under nohup.
+            installed[i] = sigaction(kSigs[i], nullptr, &prev[i]) == 0 && prev[i].sa_handler != SIG_IGN &&
+                           sigaction(kSigs[i], &sa, nullptr) == 0;
+    }
+    ~TypeSignalGuard() {
+        for (size_t i = 0; i < 3; ++i)
+            if (installed[i]) sigaction(kSigs[i], &prev[i], nullptr);
+    }
+};
 
 bool number(const Options& o, size_t i, int& out, std::string& err) {
     if (!parse_int(o.pos[i], out)) {
@@ -150,16 +193,14 @@ int cmd_screenshot(const Options& o, const std::string& sock) {
         return 2;
     }
     const bool png = ext == ".png";
+    const std::string tmp = screenshot_tmp_path();
+    FileCleanup cleanup{tmp};
     QmpClient qmp(sock);
-    if (!qmp.alive()) {
-        report_error(o, "The macOS runtime isn't running (no QMP socket at " + sock + ")");
-        return 1;
-    }
-    const std::string tmp = runtime_dir() + "/lsm-screenshot.ppm";
     std::vector<uint8_t> rgb;
     int w = 0, h = 0;
-    if (!qmp.screendump(tmp, rgb, w, h)) {
-        report_error(o, "The runtime's screen could not be captured");
+    std::string qmp_err;
+    if (!qmp.screendump(tmp, rgb, w, h, &qmp_err)) {
+        report_error(o, format_qmp_error("The runtime's screen could not be captured", qmp_err));
         return 1;
     }
     if (png) {
@@ -186,7 +227,7 @@ int cmd_screenshot(const Options& o, const std::string& sock) {
 }
 
 // move, click, drag and scroll: the pointer actions, in the guest's pixels.
-int cmd_pointer(const std::string& cmd, const Options& o, const std::string& vm_dir, const std::string& sock) {
+int cmd_pointer(const std::string& cmd, const Options& o, const std::string& sock) {
     const size_t want = cmd == "drag" ? 4 : cmd == "scroll" ? 3 : 2;
     if (o.pos.size() != want) {
         std::string err;
@@ -204,38 +245,61 @@ int cmd_pointer(const std::string& cmd, const Options& o, const std::string& vm_
             return 2;
         }
     }
-    const ScreenSize s = screen_for(o, vm_dir);
-    QmpClient qmp(sock);
-    if (!qmp.alive()) {
-        report_error(o, "The macOS runtime isn't running (no QMP socket at " + sock + ")");
-        return 1;
+    if (cmd == "scroll" && (v[2] < -kMaxScroll || v[2] > kMaxScroll)) {
+        report_error(o, "scroll takes at most " + std::to_string(kMaxScroll) + " lines at a time");
+        return 2;
     }
-    const int ax = QmpClient::px_to_qmp(v[0], s.w);
-    const int ay = QmpClient::px_to_qmp(v[1], s.h);
+    auto check_bounds = [&](int sw, int sh) {
+        for (size_t i = 0; i < (cmd == "drag" ? 4u : 2u); i += 2) {
+            if (v[i] < 0 || v[i] >= sw || v[i + 1] < 0 || v[i + 1] >= sh) {
+                report_error(o, std::to_string(v[i]) + " " + std::to_string(v[i + 1]) + " is outside the " +
+                                    std::to_string(sw) + "x" + std::to_string(sh) +
+                                    " screen (--screen WxH if the screenshot has another size)");
+                return false;
+            }
+        }
+        return true;
+    };
+    QmpClient qmp(sock);
+    int sw = o.screen_w, sh = o.screen_h;
+    if (o.have_screen) {
+        if (!check_bounds(sw, sh)) return 2;
+    } else {
+        std::string qmp_err;
+        if (!qmp.screen_size(screenshot_tmp_path(), sw, sh, &qmp_err)) {
+            report_error(o, format_qmp_error("The runtime's screen could not be captured", qmp_err));
+            return 1;
+        }
+        if (!check_bounds(sw, sh)) return 2;
+    }
+    const int ax = QmpClient::px_to_qmp(v[0], sw);
+    const int ay = QmpClient::px_to_qmp(v[1], sh);
+    std::string qmp_err;
     bool ok = false;
     if (cmd == "move") {
-        ok = qmp.move(ax, ay);
+        ok = qmp.move(ax, ay, &qmp_err);
     } else if (cmd == "click") {
-        ok = o.twice ? qmp.double_click(ax, ay, o.button) : qmp.click(ax, ay, o.button);
+        ok = o.twice ? qmp.double_click(ax, ay, o.button, &qmp_err) : qmp.click(ax, ay, o.button, &qmp_err);
     } else if (cmd == "drag") {
-        ok = qmp.drag(ax, ay, QmpClient::px_to_qmp(v[2], s.w), QmpClient::px_to_qmp(v[3], s.h), o.button);
+        ok = qmp.drag(ax, ay, QmpClient::px_to_qmp(v[2], sw), QmpClient::px_to_qmp(v[3], sh), o.button, 12,
+                      &qmp_err);
     } else if (cmd == "scroll") {
-        ok = qmp.scroll(ax, ay, v[2]);
+        ok = qmp.scroll(ax, ay, v[2], &qmp_err);
     }
     if (!ok) {
-        report_error(o, "The runtime did not take the " + cmd);
+        report_error(o, format_qmp_error("The runtime did not take the " + cmd, qmp_err));
         return 1;
     }
     if (o.json) {
         std::cout << "{\"ok\":true,\"action\":\"" << cmd << "\",\"x\":" << v[0] << ",\"y\":" << v[1]
-                  << ",\"width\":" << s.w << ",\"height\":" << s.h;
+                  << ",\"width\":" << sw << ",\"height\":" << sh;
         if (cmd == "drag") std::cout << ",\"x2\":" << v[2] << ",\"y2\":" << v[3];
         if (cmd == "scroll") std::cout << ",\"delta\":" << v[2];
         if (cmd == "click" || cmd == "drag")
             std::cout << ",\"button\":\"" << o.button << "\",\"double\":" << (o.twice ? "true" : "false");
         std::cout << "}\n";
     } else {
-        std::cout << cmd << " (" << v[0] << ", " << v[1] << ") on a " << s.w << "x" << s.h << " screen\n";
+        std::cout << cmd << " (" << v[0] << ", " << v[1] << ") on a " << sw << "x" << sh << " screen\n";
     }
     return 0;
 }
@@ -245,13 +309,15 @@ int cmd_key(const Options& o, const std::string& sock) {
         report_error(o, "key needs at least one key, e.g. lsm key ret");
         return 2;
     }
+    for (const std::string& k : o.pos)
+        if (k.empty() || k.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_") != std::string::npos) {
+            report_error(o, k + " is not a QEMU key name (like ret, esc, spc, meta_l)");
+            return 2;
+        }
     QmpClient qmp(sock);
-    if (!qmp.alive()) {
-        report_error(o, "The macOS runtime isn't running (no QMP socket at " + sock + ")");
-        return 1;
-    }
-    if (!qmp.combo(o.pos)) {
-        report_error(o, "The runtime did not take the key");
+    std::string qmp_err;
+    if (!qmp.combo(o.pos, 30, &qmp_err)) {
+        report_error(o, format_qmp_error("The runtime did not take the key", qmp_err));
         return 1;
     }
     if (o.json) {
@@ -274,13 +340,20 @@ int cmd_type(const Options& o, const std::string& sock) {
         if (i) text += ' ';
         text += o.pos[i];
     }
-    QmpClient qmp(sock);
-    if (!qmp.alive()) {
-        report_error(o, "The macOS runtime isn't running (no QMP socket at " + sock + ")");
-        return 1;
+    if (!std::all_of(text.begin(), text.end(), typeable)) {
+        report_error(o, "type only knows the characters of a US keyboard; nothing was typed");
+        return 2;
     }
-    if (!qmp.type_text(text)) {
-        report_error(o, "The runtime did not take the text");
+    TypeSignalGuard sig_guard;
+    QmpClient qmp(sock);
+    std::string qmp_err;
+    if (!qmp.type_text(text, 20, 45, &g_stop_signal, &qmp_err)) {
+        if (g_stop_signal != 0) {
+            const int sig = static_cast<int>(g_stop_signal);
+            report_error(o, "interrupted");
+            return 128 + sig;
+        }
+        report_error(o, format_qmp_error("The runtime did not take the text", qmp_err));
         return 1;
     }
     if (o.json) {
@@ -298,27 +371,6 @@ bool parse_screen_size(const std::string& text, int& w, int& h) {
     if (x == std::string::npos) return false;
     if (!parse_int(text.substr(0, x), w) || !parse_int(text.substr(x + 1), h)) return false;
     return w > 0 && h > 0;
-}
-
-ScreenSize screen_size_from_toml(const std::string& toml) {
-    // The [display] section's resolution, e.g. resolution = "1920x1080".
-    const size_t at = toml.find("[display]");
-    if (at == std::string::npos) return ScreenSize{};
-    const size_t end = toml.find("\n[", at);
-    const std::string section = toml.substr(at, end == std::string::npos ? std::string::npos : end - at);
-    const size_t p = section.find("resolution");
-    if (p == std::string::npos) return ScreenSize{};
-    const size_t q = section.find('"', p);
-    if (q == std::string::npos) return ScreenSize{};
-    const size_t e = section.find('"', q + 1);
-    if (e == std::string::npos) return ScreenSize{};
-    int w = 0, h = 0;
-    if (!parse_screen_size(section.substr(q + 1, e - q - 1), w, h)) return ScreenSize{};
-    return ScreenSize{w, h};
-}
-
-ScreenSize screen_size_of_vm(const std::string& vm_dir) {
-    return screen_size_from_toml(read_file(vm_dir + "/vm.toml"));
 }
 
 bool encode_png(const std::vector<uint8_t>& rgb, int w, int h, std::vector<uint8_t>& out) {
@@ -353,6 +405,7 @@ bool write_png(const std::string& path, const std::vector<uint8_t>& rgb, int w, 
     std::ofstream f(path, std::ios::binary | std::ios::trunc);
     if (!f) return false;
     f.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    f.close();   // a full disk can show only here
     return static_cast<bool>(f);
 }
 
@@ -366,10 +419,13 @@ int computer_use_command(const std::string& cmd, const std::vector<std::string>&
         report_error(o, err);
         return 2;
     }
+    // Ctrl+C waits for these short commands, so it can't leave a button or key down in macOS or
+    // a dump behind. A long text stays interruptible.
+    SigBlockGuard sig_guard(cmd != "type");
     const std::string dir = vm_dir(default_vm());
     const std::string sock = dir + "/qmp.sock";
     if (cmd == "screenshot") return cmd_screenshot(o, sock);
-    if (cmd == "move" || cmd == "click" || cmd == "drag" || cmd == "scroll") return cmd_pointer(cmd, o, dir, sock);
+    if (cmd == "move" || cmd == "click" || cmd == "drag" || cmd == "scroll") return cmd_pointer(cmd, o, sock);
     if (cmd == "key") return cmd_key(o, sock);
     if (cmd == "type") return cmd_type(o, sock);
     report_error(o, "unknown command: " + cmd);

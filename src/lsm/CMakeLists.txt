@@ -1,4 +1,4 @@
-find_package(SDL3 REQUIRED CONFIG)
+find_package(SDL3 3.4 REQUIRED CONFIG)   # SDL_SavePNG_IO
 find_package(Threads REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(LZ4 REQUIRED IMPORTED_TARGET liblz4)
@@ -32,6 +32,8 @@ add_library(lsm-session STATIC
 )
 target_compile_options(lsm-session PRIVATE -Wall -Wextra)
 target_link_libraries(lsm-session PUBLIC lsmcore lsm-capture-frame)
+
+# lsm's screenshot, pointer and keyboard commands.
 add_library(lsm-computer-use STATIC computer_use.cpp)
 target_compile_options(lsm-computer-use PRIVATE -Wall -Wextra)
 target_include_directories(lsm-computer-use PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})

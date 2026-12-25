@@ -9,6 +9,7 @@
 //   lsm app <bundle> [what [value]] shows or changes how a Mac app sits on this desktop
 //   lsm desktop <bundle> [name]    adds a launcher entry for a Mac app
 //   lsm shell [command]            a shell (or one command) inside the runtime
+//   lsm screenshot|move|click|drag|scroll|key|type   see and drive the runtime's screen
 //   lsm stop                       shuts the runtime down
 #include "desktop.hpp"
 #include "computer_use.hpp"
